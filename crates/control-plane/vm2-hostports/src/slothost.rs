@@ -177,7 +177,15 @@ pub fn resolve_active_crag_claude(
         .as_ref()
         .map(|(p, _)| p.clone())
         .unwrap_or_else(|| format!("claude-code-{version}/claude"));
-    let bin = if custom_os {
+    // On a node the slot image bakes Claude into /opt/kin-live; only a custom-erofs KVM guest
+    // runs from the shared store instead (it has no /opt/kin-live). A node Docker slot that is
+    // custom-OS by kernel or runtime mode still has no /opt/kin/store, so it keeps the baked
+    // path, like the kernel config (`kernel_config.rs` resolves node slots the same way).
+    let store_claude = custom_os
+        && (!baked_kernel
+            || (vm2_slot::kind::is_kvm_runtime(&v)
+                && vm2_slot::kind::is_custom_kvm_mode(&v, &ModeOpts::default(), env)));
+    let bin = if store_claude {
         format!(
             "{}/claude/current",
             vm2_slot::kernel_config::CUSTOM_OS_STORE_GUEST_DIR
@@ -352,6 +360,24 @@ mod tests {
         );
         assert!(!r.custom_os);
         assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn node_custom_os_docker_slot_keeps_baked_live_dir() {
+        // Custom-OS by kernel, but a Docker container on a node: no /opt/kin/store inside.
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker", "runtime_mode": "custom-os" },
+        });
+        let r = resolve(&vm, true);
+        assert!(r.custom_os);
+        assert_eq!(
+            r.bin,
+            format!("/opt/kin-live/crag-v2/claude-code-{DEFAULT_CRAG_CLAUDE_VERSION}/claude")
+        );
     }
 
     #[test]
