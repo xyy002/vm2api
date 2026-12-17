@@ -2341,17 +2341,24 @@ pub fn enrich_vm_with(
     )
     .set(
         "unschedulable_reason",
-        triad
-            .get("unschedulable_reason")
-            .cloned()
-            .unwrap_or(Value::Null),
+        or_null(&[
+            triad.get("unschedulable_reason"),
+            two.get("unschedulable_reason"),
+        ]),
     )
     .set(
         "unschedulable_text",
-        triad
-            .get("unschedulable_text")
-            .cloned()
-            .unwrap_or(Value::Null),
+        if truthy(triad.get("unschedulable_reason")) {
+            triad
+                .get("unschedulable_text")
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            or_null(&[
+                triad.get("unschedulable_text"),
+                two.get("unschedulable_text"),
+            ])
+        },
     )
     .set(
         "unschedulable_detail",
@@ -2646,5 +2653,91 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
             Value::Null
         );
+    }
+}
+
+#[cfg(test)]
+mod live_unschedulable_reason_tests {
+    use super::*;
+
+    fn claude_slot() -> Value {
+        json!({
+            "id": "vm-a2",
+            "platform": "anthropic",
+            "schedulable": true,
+            "has_token": true,
+            "has_refresh": true,
+        })
+    }
+
+    fn with_live(node: Value) -> ListInputs {
+        let mut i = ListInputs::default();
+        i.live_nodes.insert("claude_vm:vm-a2".into(), node);
+        i
+    }
+
+    #[test]
+    fn scheduler_credential_lock_names_its_reason_when_the_record_is_on() {
+        let i = with_live(json!({
+            "availability_state": "unavailable",
+            "unavailable_reasons": ["auth_dead"],
+            "schedulable": false,
+            "unschedulable_reason": "reauth_required",
+        }));
+        let out = enrich_vm(&claude_slot(), &i, "admin", 0.0);
+        assert_eq!(out["schedule_state"], "unschedulable");
+        assert_eq!(out["unschedulable_reason"], "reauth_required");
+        assert_eq!(out["unschedulable_text"], "需重新授权");
+    }
+
+    #[test]
+    fn scheduler_revoke_lock_uses_the_local_reason_table() {
+        let i = with_live(json!({
+            "availability_state": "unavailable",
+            "unavailable_reasons": ["auth_dead"],
+            "schedulable": false,
+            "unschedulable_reason": "oauth_revoked",
+        }));
+        let out = enrich_vm(&claude_slot(), &i, "admin", 0.0);
+        assert_eq!(out["unschedulable_reason"], "oauth_revoked");
+        assert_eq!(out["unschedulable_text"], "凭证吊销");
+    }
+
+    #[test]
+    fn deterministic_live_reason_without_a_code_falls_back_to_the_reason_list() {
+        let i = with_live(json!({
+            "availability_state": "unavailable",
+            "unavailable_reasons": ["permanent_ban"],
+        }));
+        let out = enrich_vm(&claude_slot(), &i, "admin", 0.0);
+        assert_eq!(out["schedule_state"], "unschedulable");
+        assert_eq!(out["unschedulable_reason"], "permanent_ban");
+        assert_eq!(out["unschedulable_text"], "账号封禁");
+    }
+
+    #[test]
+    fn transient_live_unavailability_adds_no_unschedulable_reason() {
+        let i = with_live(json!({
+            "availability_state": "unavailable",
+            "unavailable_reasons": ["hard_fault_cooldown"],
+        }));
+        let out = enrich_vm(&claude_slot(), &i, "admin", 0.0);
+        assert_eq!(out["schedule_state"], "on");
+        assert_eq!(out["unschedulable_reason"], Value::Null);
+        assert_eq!(out["unschedulable_text"], Value::Null);
+    }
+
+    #[test]
+    fn local_unschedulable_reason_wins_over_the_live_one() {
+        let mut vm = claude_slot();
+        vm["unschedulable"] = json!({ "reason": "proxy_required" });
+        let i = with_live(json!({
+            "availability_state": "unavailable",
+            "unavailable_reasons": ["auth_dead"],
+            "unschedulable_reason": "reauth_required",
+        }));
+        let out = enrich_vm(&vm, &i, "admin", 0.0);
+        assert_eq!(out["unschedulable_reason"], "proxy_required");
+        assert_eq!(out["unschedulable_text"], "未绑代理");
     }
 }

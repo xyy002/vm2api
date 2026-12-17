@@ -277,6 +277,8 @@ pub trait SlotCredRuntime: Send + Sync {
     async fn sync_config_now(&self, reason: &str);
     /// `schedulerRuntime.unrestNode('claude_vm:<id>')` (or `poolScheduler.unrestVmNode`).
     async fn unrest_node(&self, vm_id: &str);
+    /// `schedulerRuntime.notifyCredentialReplaced('claude_vm:<id>', { source: 'refresh' })`.
+    async fn notify_credential_replaced(&self, _vm_id: &str) {}
     /// `accountQuota.repo.get(id)` → `repo.save({ ...row, email: null, name: id })`.
     fn account_repo_clear_email(&self, vm_id: &str);
     /// `scheduleOfficialCcBootstrap({ vmId, force: true, credentialMode, incomingOauth, ... })`

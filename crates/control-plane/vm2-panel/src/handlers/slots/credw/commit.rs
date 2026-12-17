@@ -720,6 +720,10 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
             client_sync.get("error").cloned().unwrap_or(Value::Null),
         );
     }
+    // import-commit.mjs:590: a plain unrest keeps ban / revoke / reauth health verdicts, which the
+    // scheduler replays onto the node; only a credential replacement resets them. It runs even
+    // when the slot stays switched off so a later switch-on does not resurrect the old verdict.
+    rt.notify_credential_replaced(vm_id).await;
     if existing.get("schedulable") != Some(&json!(false)) {
         rt.unrest_node(vm_id).await;
     }
