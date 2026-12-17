@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_core::node_state::QuotaSample;
-use scheduler_proto::{NodeKey, UnrestRequest};
+use scheduler_proto::{HealthCredentialReplacedRequest, NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -4349,6 +4349,18 @@ impl SlotCredRuntime for P6Runtime {
 
     async fn unrest_node(&self, vm_id: &str) {
         self.engine_unrest(vm_id);
+    }
+
+    async fn notify_credential_replaced(&self, vm_id: &str) {
+        let _ = self
+            .engine
+            .credential_replaced(HealthCredentialReplacedRequest {
+                node_key: NodeKey::from(self.node_key(vm_id).as_str()),
+                channel: None,
+                source: Some("refresh".into()),
+                observed_at_ms: None,
+            });
+        (self.on_resync)("credential_replaced");
     }
 
     fn account_repo_clear_email(&self, vm_id: &str) {

@@ -1494,6 +1494,52 @@ fn stale_proxy_hold_text(vm: &Value) -> Option<&'static str> {
     Some("历史代理遗留")
 }
 
+/// Display text of the scheduler's own lock codes (`engine.rs` `apply_health_verdict_to_node`,
+/// `UnavailableReason`), which never appear on a local record.
+fn live_unschedulable_text(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "reauth_required" => "需重新授权",
+        "verification_required" => "需账号验证",
+        "auth_dead" => "凭证失效",
+        "permanent_ban" => "账号封禁",
+        "ban_suspected" => "疑似封禁",
+        "location_unsupported" => "地区不支持",
+        "client_unsupported" => "客户端不支持",
+        "account_ineligible" => "账号不符合条件",
+        "license_invalid" => "许可无效",
+        _ => return None,
+    })
+}
+
+/// The live scheduler's cause when it alone holds the slot unschedulable: the local record says
+/// on, so the triad has no reason and the card would otherwise read a bare "错误".
+fn live_unschedulable_reason(live: Option<&Value>, reasons: &[String]) -> Option<(String, Value)> {
+    let code = [
+        at(live, "unschedulable_reason"),
+        at(live, "permanent_reason"),
+    ]
+    .into_iter()
+    .find(|v| truthy(*v))
+    .map(|v| trim(&string(v)).to_owned())
+    .filter(|s| !s.is_empty())
+    .or_else(|| {
+        reasons
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.as_str(),
+                    "permanent_ban" | "auth_dead" | "license_invalid"
+                )
+            })
+            .cloned()
+    })?;
+    let text = match text_of(Some(&json!(code))) {
+        Value::String(s) if !s.is_empty() => json!(s),
+        _ => live_unschedulable_text(&code).map_or(Value::Null, |t| json!(t)),
+    };
+    Some((code, text))
+}
+
 /// `projectTwoStateStatus({ triad, liveNode })`.
 pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
     let ss = triad.get("schedule_state").and_then(Value::as_str);
@@ -1557,13 +1603,20 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
                 "unavailable_text": super::js::or_null(&[triad.get("restriction_text")]),
             });
         }
-        return json!({
+        let mut out = json!({
             "availability_state": "unavailable",
             "restricted": false,
             "restrict_reasons": [],
             "unavailable_reasons": reasons,
             "schedule_state": if ss == Some("off") { "off" } else { "unschedulable" },
         });
+        if rust_only {
+            if let Some((code, text)) = live_unschedulable_reason(live, &reasons) {
+                out["unschedulable_reason"] = json!(code);
+                out["unschedulable_text"] = text;
+            }
+        }
+        return out;
     }
     let mut r: Vec<String> = Vec::new();
     for s in crate::p10::pools::attribute_saturation(at(live, "restrict_reasons"), live) {
