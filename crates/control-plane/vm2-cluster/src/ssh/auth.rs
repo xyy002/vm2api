@@ -8,6 +8,9 @@
 /// One configured method.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMethod {
+    /// RFC 4252 `none`: gateways that put an access token in the user name (InstaBox
+    /// `ssh ibssh_…@host`) let the session in without any secret.
+    None,
     PublicKey {
         key: String,
         passphrase: Option<String>,
@@ -21,6 +24,7 @@ impl AuthMethod {
     /// ssh2 / RFC 4252 method name.
     pub fn kind(&self) -> &'static str {
         match self {
+            AuthMethod::None => "none",
             AuthMethod::PublicKey { .. } => "publickey",
             AuthMethod::Password(_) => "password",
             AuthMethod::KeyboardInteractive(_) => "keyboard-interactive",
@@ -32,7 +36,7 @@ impl AuthMethod {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
-    /// `key` or `password`.
+    /// `key`, `password` or `none`.
     pub auth_type: String,
     pub password: Option<String>,
     pub private_key: Option<String>,
@@ -50,6 +54,9 @@ pub struct AuthPlan {
 impl AuthPlan {
     pub fn new(creds: &Credentials) -> Self {
         let mut methods = Vec::new();
+        if creds.auth_type == "none" {
+            methods.push(AuthMethod::None);
+        }
         if creds.auth_type == "key" {
             if let Some(k) = creds.private_key.as_ref().filter(|k| !k.is_empty()) {
                 methods.push(AuthMethod::PublicKey {
@@ -99,5 +106,42 @@ impl AuthPlan {
             self.remaining.remove(i);
         }
         Some(pick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creds(auth_type: &str) -> Credentials {
+        Credentials {
+            username: "ibssh_token".into(),
+            auth_type: auth_type.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn none_plan_offers_none_once() {
+        let mut plan = AuthPlan::new(&creds("none"));
+        assert_eq!(plan.next(None, false), Some(AuthMethod::None));
+        let left = vec!["publickey".to_string()];
+        assert_eq!(plan.next(Some(&left), false), None);
+    }
+
+    #[test]
+    fn none_is_never_added_to_key_or_password_plans() {
+        let mut c = creds("password");
+        c.password = Some("pw".into());
+        let mut plan = AuthPlan::new(&c);
+        assert_eq!(
+            plan.next(None, false),
+            Some(AuthMethod::Password("pw".into()))
+        );
+        assert_eq!(
+            plan.next(Some(&["keyboard-interactive".to_string()]), false),
+            Some(AuthMethod::KeyboardInteractive("pw".into()))
+        );
+        assert_eq!(plan.next(Some(&["none".to_string()]), false), None);
     }
 }

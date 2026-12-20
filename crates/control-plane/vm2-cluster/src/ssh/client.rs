@@ -195,6 +195,7 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
             return Err(auth_failed());
         };
         let r = match method {
+            AuthMethod::None => handle.authenticate_none(&creds.username).await,
             AuthMethod::PublicKey { key, passphrase } => {
                 let k = russh::keys::decode_secret_key(&key, passphrase.as_deref())
                     .map_err(|_| auth_failed())?;

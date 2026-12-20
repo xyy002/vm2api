@@ -21,6 +21,12 @@ import { CLUSTER_NODES_KEY } from '@/features/cluster/queries'
 
 export type SshPanelTab = 'terminal' | 'docker' | 'link'
 
+const AUTH_TYPE_TEXT: Record<string, string> = {
+  key: '私钥',
+  password: '密码',
+  none: '免密钥（令牌用户名）',
+}
+
 /** 弹出式节点面板：终端 / Docker / 连接。`node` 跟着节点列表轮询刷新；`tab` 是打开时停在哪一页。 */
 export function SshPanel({
   node,
@@ -137,7 +143,7 @@ function LinkTab({
     ['连接于', node.link.connected_at || '—'],
     ['下次重试', node.link.next_retry_at || '—'],
     ['经由', jump ? `${jump.label} · ${jump.host}` : '直连'],
-    ['认证', node.auth_type === 'key' ? '私钥' : '密码'],
+    ['认证', AUTH_TYPE_TEXT[node.auth_type] || node.auth_type],
     ['固定指纹', `${node.host_key_alg} ${node.host_key_sha256}`],
     node.platform === 'darwin'
       ? ['运行方式', 'macOS 原生（槽位是 launchd 服务，不用 Docker）']

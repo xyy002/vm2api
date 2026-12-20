@@ -102,6 +102,31 @@ describe('node edit payloads', () => {
     )
   })
 
+  it('switches to token login (none) without sending any secret', () => {
+    const draft = {
+      ...connectionDraft(node),
+      authType: 'none' as const,
+      replaceCredentials: true,
+      privateKey: 'unused',
+      password: 'unused',
+    }
+    expect(connectionNodePatch(node, draft, counts)).toEqual({
+      expected_updated_at: node.updated_at,
+      auth_type: 'none',
+    })
+    const noneNode = { ...node, auth_type: 'none' as const }
+    expect(() =>
+      connectionNodePatch(noneNode, connectionDraft(noneNode), counts)
+    ).toThrow('未修改')
+    expect(() =>
+      connectionNodePatch(
+        noneNode,
+        { ...connectionDraft(noneNode), authType: 'key' },
+        counts
+      )
+    ).toThrow('新的私钥')
+  })
+
   it('explicit key replacement clears the old passphrase when the new one is empty', () => {
     const draft = {
       ...connectionDraft(node),

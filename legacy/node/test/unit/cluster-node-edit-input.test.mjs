@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import ssh2 from 'ssh2'
 import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
 import { mergeNodeEdit } from '../../src/lib/cluster/node-edit.mjs'
+import { createAuthHandler } from '../../src/lib/cluster/ssh-auth.mjs'
 
 const encryptedKey = ssh2.utils
   .generateKeyPairSync('ecdsa', {
@@ -246,4 +247,24 @@ test('an insert failure that is not an endpoint clash keeps its own identity', (
       (thrown) => thrown === err,
     )
   }
+})
+
+test('token login (none) stores no secret and offers only the none method', () => {
+  const saved = fixture({ auth_type: 'none', password: 'ignored', private_key: 'ignored' })
+  assert.equal(saved.node.auth_type, 'none')
+  assert.deepEqual(saved.secrets, { password: null, privateKey: null, passphrase: null })
+
+  const fromKey = edit(keyFixture(), { auth_type: 'none' }).normalized
+  assert.equal(fromKey.auth_type, 'none')
+  assert.equal(fromKey.private_key, null)
+  assert.equal(fromKey.passphrase, null)
+  for (const field of ['password', 'private_key', 'passphrase']) {
+    assert.throws(() => edit(keyFixture(), { auth_type: 'none', [field]: 'x' }), { code: 'invalid_node_patch' }, field)
+  }
+
+  const offered = []
+  const handler = createAuthHandler({ username: 'ibssh_token', authType: 'none' })
+  handler(null, false, (m) => offered.push(m))
+  handler(['publickey'], false, (m) => offered.push(m))
+  assert.deepEqual(offered, [{ type: 'none', username: 'ibssh_token' }, false])
 })

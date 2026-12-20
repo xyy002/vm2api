@@ -1,10 +1,14 @@
-import type { ClusterApiNode, ClusterNodePatch } from '@/types/panel-cluster'
+import type {
+  ClusterApiNode,
+  ClusterAuthType,
+  ClusterNodePatch,
+} from '@/types/panel-cluster'
 
 export type NodeConnectionDraft = {
   host: string
   port: string
   username: string
-  authType: 'key' | 'password'
+  authType: ClusterAuthType
   replaceCredentials: boolean
   privateKey: string
   passphrase: string
@@ -67,7 +71,8 @@ export function connectionNodePatch(
   }
   const authChanged = draft.authType !== node.auth_type
   if (authChanged) patch.auth_type = draft.authType
-  if (authChanged || draft.replaceCredentials) {
+  // `none` stores no secret, so there is nothing to replace.
+  if (draft.authType !== 'none' && (authChanged || draft.replaceCredentials)) {
     if (draft.authType === 'key') {
       if (!draft.privateKey.trim()) throw new Error('请填写新的私钥')
       patch.private_key = draft.privateKey.trim()
