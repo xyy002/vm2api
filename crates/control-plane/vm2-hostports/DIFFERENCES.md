@@ -23,7 +23,7 @@
 | H-14 | `egress.mjs` `spawnDetachedEgress` | Node `spawn(..., { detached: true })` + `unref()` | `process_group(0)` + 后台线程 `wait()`（不留僵尸），stdout/stderr 接 `egress.log`（O_APPEND / O_NOFOLLOW / 0600，超 10 MiB 轮转 2 份），环境带 `KIN_EGRESS_LOG_FILE` | 等价；helper 不随 vm2d 退出 |
 | H-15 | `cluster/slot-image.mjs:115` `slotPayload`（`src/slot_payload.rs`） | 节点镜像的全部文件 | 全量移植（kin-kernel 包装与二进制、cli-node / cc-node、glibc 垫片、kin-worker、kin-oauth-auth、kin-egress、CRAG v2、kin-codex-kernel，`requireElf` / `binOr` / `codexKernelBinPath` 同 Node）；与 Node 对拍 13 场景 0 差异 | `codexKernelBinPath` 的最后候选 `path.resolve('bin/kin-codex-kernel')` 按 vm2d 进程的 cwd 解析（同 Node） |
 | H-16 | `guest-identity.mjs` `collectSlotIdentity`（`src/identity.rs`） | `syncNativeTelemetry` 内调 `writeKernelConfig`（含 publish）后 `slotHost.syncRun` | 写 kernel.json（`publish:false` 同安装路径）后经 supervisor 的节点 `run/` 推送；`changed` 恒报 `false` | 调用方（fleet collect / 官方 CC）只看 `wrote`；与 Node 对拍 16 场景 0 差异（遥测与推送按场景作答） |
-| H-17 | `remote-slot.mjs:1632` `refreshNodeSlotPayload`（vm2-cluster `refresh_docker_slot_payload`） | macOS 原生节点走 `refreshNativeSlotPayload` | 原生节点不支持（vm2d 无原生节点；`HostKernelExecution::refresh_cluster_slot` 只处理 Docker / KVM 节点槽）；运行中的槽在 CRAG 运行准入内执行（同 Node） | 线上无 macOS 节点 |
+| H-17 | `remote-slot.mjs:1632` `refreshNodeSlotPayload`（vm2-cluster `refresh_docker_slot_payload`） | macOS 原生节点走 `refreshNativeSlotPayload` | 相同：`NodeSlotRuntime` 按节点平台分流，macOS 节点走 vm2-cluster `refresh_native_slot_payload`（新 darwin 包 = 新摘要 = 新 plist，运行中的槽重启到新包）；运行中的槽在 CRAG 运行准入内执行（同 Node） | — |
 
 ## I2c（12-11）
 

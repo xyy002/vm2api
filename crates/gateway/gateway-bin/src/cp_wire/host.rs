@@ -360,6 +360,9 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
             owner: Arc::new(vm2_crag::license::slot::default_slot_owner),
             list_vms: list_vms.clone(),
             device_activation_url: vm2_crag::license::slot::DEVICE_ACTIVATION_URL.into(),
+            node_platform: Some(vm2_jobports::shell::HostSlotShell::cluster_platform(
+                plane.cluster.clone(),
+            )),
         },
         host_env.clone(),
         package.clone() as Arc<dyn vm2_crag::license::PackageTrust>,
@@ -421,6 +424,10 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         }),
         linux: cfg!(target_os = "linux"),
         now_ms: Arc::new(vm2_jscompat::time::now_millis),
+        native: Some({
+            let l = license.clone();
+            Arc::new(move |vm: &Value| l.native_darwin(vm))
+        }),
     });
     let inventory = Arc::new(vm2_crag::inventory::RuntimeInventory::new(
         Arc::new(vm2_hostports::crag::HostInventoryProbe {

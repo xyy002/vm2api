@@ -836,6 +836,79 @@ pub struct HostShape {
     /// `host.bins.{cli, cc}` when they differ from the local slot home (cluster nodes bake
     /// the CLIs at `/opt/kin-live`); `None` = `slotCliNodeBin(vm)` / `slotCcNodeBin(vm)`.
     pub bins: Option<(String, String)>,
+    /// A CRAG slot run by launchd on a macOS node: the node-side paths its kernel.json names.
+    pub darwin: Option<DarwinCragPaths>,
+}
+
+/// Node-side layout of a CRAG slot on a macOS node (`<root>/vms/<id>` and the shared
+/// darwin payload `<root>/native/<digest>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DarwinCragPaths {
+    pub dir: String,
+    pub home: String,
+    pub claude: String,
+    pub run: String,
+    pub payload: String,
+}
+
+impl DarwinCragPaths {
+    pub fn new(root: &str, vm_id: &str, payload_digest: &str) -> Self {
+        let dir = format!("{}/vms/{vm_id}", root.trim_end_matches('/'));
+        Self {
+            home: format!("{dir}/cli-home"),
+            claude: format!("{dir}/claude"),
+            run: format!("{dir}/run"),
+            payload: format!("{}/native/{payload_digest}", root.trim_end_matches('/')),
+            dir,
+        }
+    }
+    pub fn license_dir(&self) -> String {
+        format!("{}/crag-license", self.run)
+    }
+    pub fn asset_dir(&self) -> String {
+        format!("{}/crag-assets", self.dir)
+    }
+}
+
+/// kernel.json fields that replace the container defaults for a CRAG slot on a macOS node:
+/// node paths, the payload's own `claude`, one session over `native_shm`, a darwin machine
+/// profile, no telemetry and no proxy (the node's own network is the exit).
+pub fn apply_darwin_crag_overlay(config: &mut JsObject, p: &DarwinCragPaths) {
+    for key in [
+        "telemetry",
+        "memory_high_mib",
+        "wire_profile_readonly_dir",
+        "bridge_socket_dir",
+        "listen_vsock_port",
+    ] {
+        config.remove(key);
+    }
+    config.set("socket_path", format!("{}/kernel.sock", p.run));
+    config.set("credential_path", format!("{}/credentials.json", p.claude));
+    config.set("license_dir", p.license_dir());
+    config.set("claude_bin", format!("{}/claude", p.payload));
+    config.set("work_dir", p.home.clone());
+    config.set("config_dir", p.claude.clone());
+    config.set("asset_dir", p.asset_dir());
+    config.set("transport", "native_shm");
+    config.set("shm_profile", CO_LOCATED_SHM_PROFILE);
+    config.set("slots_per_worker", 1.0);
+    config.set("session_slots", 1.0);
+    config.set("host", "127.0.0.1");
+    config.set("port", 0.0);
+    config.set("disable_dumpable", false);
+    config.set("require_strict_sandbox", false);
+    let mut mp = JsObject::new();
+    mp.set("os_family", "darwin");
+    mp.set("platform", "macos");
+    mp.set("platform_raw", "darwin");
+    mp.set("stainless_os", "MacOS");
+    mp.set("stainless_arch", "arm64");
+    config.set("machine_profile", mp);
+    config.set("proxy_url", "");
+    config.set("runtime_variant", "crag-v2");
+    config.set("crag_kernel_version", "v2");
+    config.set("cli_version", "");
 }
 
 /// Per-call options of `writeKernelConfig` (the ones that change values).
@@ -1339,7 +1412,7 @@ pub fn plan_kernel_config(
 
     let crag_v2 = dataplane == "crag"
         && resolve_crag_kernel_version(&target, &kernel_routing) == Some("v2")
-        && !ctx.host.native;
+        && (!ctx.host.native || ctx.host.darwin.is_some());
     let mut private_dirs = false;
     let mut accept_native_setup = None;
     let crag_block = crag_v2.then(|| {
@@ -1512,7 +1585,10 @@ pub fn plan_kernel_config(
             String::new()
         },
     };
-    let config = build_kernel_config(&input);
+    let mut config = build_kernel_config(&input);
+    if let (true, Some(paths)) = (crag_v2, &ctx.host.darwin) {
+        apply_darwin_crag_overlay(&mut config, paths);
+    }
     KernelPlan {
         input,
         config,
@@ -2040,6 +2116,76 @@ pub fn kernel_json_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_crag_overlay_names_node_paths() {
+        let env = SlotEnv::default();
+        let p = DarwinCragPaths::new("/Users/n/.vm2api/", "vm-1", "0123456789abcdef");
+        let ctx = KernelCtx {
+            project_root: "",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "arm64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape {
+                native: true,
+                baked_kernel: true,
+                node_paths: Some(NodePaths {
+                    run: p.run.clone(),
+                    claude: p.claude.clone(),
+                }),
+                bins: None,
+                darwin: Some(p.clone()),
+            },
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let vm = jsjson::parse(
+            r#"{"id":"vm-1","node_id":"mac","dataplane":"crag","crag_kernel_version":"v2","telemetry_enabled":true}"#,
+        )
+        .unwrap();
+        let plan = plan_kernel_config(
+            &ctx,
+            &vm,
+            &vm,
+            &JsObject::new(),
+            "tok",
+            &KernelOpts::default(),
+        );
+        assert!(plan.crag_v2);
+        let c = &plan.config;
+        let s = |k: &str| c.get(k).map(JsValue::to_js_string).unwrap_or_default();
+        let dir = "/Users/n/.vm2api/vms/vm-1";
+        assert_eq!(s("socket_path"), format!("{dir}/run/kernel.sock"));
+        assert_eq!(
+            s("credential_path"),
+            format!("{dir}/claude/credentials.json")
+        );
+        assert_eq!(s("license_dir"), format!("{dir}/run/crag-license"));
+        assert_eq!(s("asset_dir"), format!("{dir}/crag-assets"));
+        assert_eq!(s("work_dir"), format!("{dir}/cli-home"));
+        assert_eq!(s("config_dir"), format!("{dir}/claude"));
+        assert_eq!(
+            s("claude_bin"),
+            "/Users/n/.vm2api/native/0123456789abcdef/claude"
+        );
+        assert_eq!(s("transport"), "native_shm");
+        assert_eq!(s("dataplane"), "crag");
+        assert_eq!(c.get("session_slots"), Some(&JsValue::from(1.0)));
+        assert_eq!(c.get("require_strict_sandbox"), Some(&JsValue::Bool(false)));
+        assert_eq!(
+            get(c.get("machine_profile"), "os_family").map(JsValue::to_js_string),
+            Some("darwin".into())
+        );
+        for gone in ["telemetry", "memory_high_mib", "listen_vsock_port"] {
+            assert!(c.get(gone).is_none(), "{gone} must not be set");
+        }
+    }
 
     #[test]
     fn docker_uses_mounted_home_unless_host_supplies_bins() {

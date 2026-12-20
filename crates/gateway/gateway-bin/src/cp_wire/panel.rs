@@ -770,8 +770,11 @@ impl vm2_panel::services::KeyInflight for PanelKeyInflight {
     }
 }
 
-/// P8 slot records (`getVm` / `listVms`).
-pub struct P8Slots(pub Arc<vm2_slot::vm_file::VmStore>);
+/// P8 slot records (`getVm` / `listVms`); the licence store answers `isNativeNodeVm`.
+pub struct P8Slots(
+    pub Arc<vm2_slot::vm_file::VmStore>,
+    pub Option<Arc<vm2_crag::license::slot::FsLicense>>,
+);
 
 impl P8Slots {
     fn list_all(&self) -> Vec<Value> {
@@ -789,6 +792,9 @@ impl vm2_panel::p8::SlotRecords for P8Slots {
             .into_iter()
             .map(|(_, o)| vm_value(&o))
             .collect()
+    }
+    fn is_native_node(&self, vm: &Value) -> bool {
+        self.1.as_ref().is_some_and(|l| l.native_darwin(vm))
     }
 }
 
@@ -989,7 +995,8 @@ fn build_p8_deps(
 ) {
     let host = &i.host;
     let store = i.slots.vm_store.clone();
-    let mut p8 = vm2_panel::p8::P8Deps::new(Arc::new(P8Slots(store.clone())));
+    let mut p8 =
+        vm2_panel::p8::P8Deps::new(Arc::new(P8Slots(store.clone(), Some(host.license.clone()))));
     p8.subscription = Some(host.subscription.clone() as Arc<dyn vm2_crag::routes::SubscriptionOps>);
     let get_store = store.clone();
     let list_store = store.clone();
@@ -997,8 +1004,9 @@ fn build_p8_deps(
         license: host.license.clone(),
         subscription: host.subscription.clone(),
         get_vm: Arc::new(move |id: &str| get_store.read(id).ok().flatten().map(|o| vm_value(&o))),
-        list_vms: Arc::new(move || P8Slots(list_store.clone()).list_all()),
+        list_vms: Arc::new(move || P8Slots(list_store.clone(), None).list_all()),
         remote: Some(host.remote_grant.clone() as Arc<dyn vm2_panel::p8::wiring::RemoteGrant>),
+        cluster: Some(i.slots.cluster.clone()),
     }));
     let token = i
         .env

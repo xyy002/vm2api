@@ -288,6 +288,9 @@ pub struct ManagerConfig {
     pub socket_dir: PathBuf,
     /// The node's address for host-network containers.
     pub public_ip: String,
+    /// darwin/arm64 CRAG payload for macOS nodes (`KIN_DARWIN_PAYLOAD_DIR` or
+    /// `<project>/payload/darwin-arm64`).
+    pub darwin_payload_dir: PathBuf,
 }
 
 /// Hooks into the rest of vm2d.
@@ -344,6 +347,8 @@ pub struct ClusterManager {
     /// Host facts per connection (`hosts` WeakMap keyed by client) and per node (`hostFacts`).
     hosts: Mutex<BTreeMap<u64, NodeHost>>,
     host_facts: Mutex<BTreeMap<String, NodeHost>>,
+    /// Stored platform per node, so sync readers know a macOS node before its link is up.
+    platforms: Mutex<BTreeMap<String, String>>,
     health: Mutex<BTreeMap<String, Health>>,
     direct: Mutex<BTreeMap<String, DirectState>>,
     installs: Mutex<BTreeMap<String, InstallJob>>,
@@ -382,6 +387,7 @@ impl ClusterManager {
             slot_relays: Mutex::new(BTreeMap::new()),
             hosts: Mutex::new(BTreeMap::new()),
             host_facts: Mutex::new(BTreeMap::new()),
+            platforms: Mutex::new(BTreeMap::new()),
             health: Mutex::new(BTreeMap::new()),
             direct: Mutex::new(BTreeMap::new()),
             installs: Mutex::new(BTreeMap::new()),
@@ -477,6 +483,9 @@ impl ClusterManager {
     /// registered on vm2-jobs by the caller ([`Self::health_tick`], [`Self::direct_tick`]).
     pub async fn start(self: &Arc<Self>) -> ClusterResult<()> {
         for node in self.repo.list().await? {
+            // Cache the platform before the link can come up: its first health check picks
+            // the darwin host probe from `cached_platform`.
+            self.node_platform(&node.id()).await;
             self.attach(&node);
         }
         Ok(())
@@ -689,11 +698,24 @@ impl ClusterManager {
         })
     }
 
-    /// `nodePlatform(id)` from the last known host facts, without a repo round trip
-    /// (`linux` when unknown, like Node).
+    /// The darwin/arm64 CRAG payload published to macOS nodes.
+    pub fn darwin_payload_dir(&self) -> &std::path::Path {
+        &self.cfg.darwin_payload_dir
+    }
+
+    /// `nodePlatform(id)` from the last known host facts or stored platform, without a repo
+    /// round trip (`linux` when unknown, like Node).
     pub fn cached_platform(&self, id: &str) -> String {
-        match self.host_facts.lock().get(id) {
-            Some(h) if h.platform == "darwin" => "darwin".into(),
+        if let Some(h) = self.host_facts.lock().get(id) {
+            return if h.platform == "darwin" {
+                "darwin"
+            } else {
+                "linux"
+            }
+            .into();
+        }
+        match self.platforms.lock().get(id) {
+            Some(p) if p == "darwin" => "darwin".into(),
             _ => "linux".into(),
         }
     }
@@ -720,17 +742,23 @@ impl ClusterManager {
             return;
         }
         self.host_facts.lock().insert(id.to_string(), h.clone());
-        if self.node_platform(id).await != h.platform {
-            let _ = self.repo.set_platform(id, &h.platform).await;
+        if self.node_platform(id).await != h.platform
+            && self.repo.set_platform(id, &h.platform).await.is_ok()
+        {
+            self.platforms
+                .lock()
+                .insert(id.to_string(), h.platform.clone());
         }
     }
 
     /// `nodePlatform(id)`: `linux` unless the stored platform is `darwin`.
     pub async fn node_platform(&self, id: &str) -> String {
-        match self.repo.platform(id).await {
+        let p: String = match self.repo.platform(id).await {
             Ok(Some(p)) if p == "darwin" => "darwin".into(),
             _ => "linux".into(),
-        }
+        };
+        self.platforms.lock().insert(id.to_string(), p.clone());
+        p
     }
 
     /// `assertLinuxNode(id, what)`.
@@ -839,14 +867,28 @@ impl ClusterManager {
             Err(e) if e.code == "streamlocal_failed" => latency = Some(t0.elapsed()),
             Err(_) => {}
         }
-        let host_cmd = crate::node_host::node_host_command();
+        let darwin = self.cached_platform(id) == "darwin";
+        let host_cmd = if darwin {
+            crate::node_host::node_host_command_darwin()
+        } else {
+            crate::node_host::node_host_command()
+        };
         let host_read = exec_collect(
             &*conn.session,
             &host_cmd,
             Duration::from_millis(crate::node_host::NODE_HOST_TIMEOUT_MS),
             1 << 20,
         );
-        let docker_fut = self.docker_health(id, &conn);
+        let docker_fut = async {
+            if darwin {
+                (
+                    json!({"ok": false, "error": NATIVE_NO_DOCKER, "native": true}),
+                    Value::Null,
+                )
+            } else {
+                self.docker_health(id, &conn).await
+            }
+        };
         let (host_out, (docker, containers)) = tokio::join!(host_read, docker_fut);
         let host = host_out
             .ok()
@@ -1924,6 +1966,7 @@ impl ClusterManager {
         self.installs.lock().remove(id);
         self.direct.lock().remove(id);
         self.host_facts.lock().remove(id);
+        self.platforms.lock().remove(id);
         self.repo.remove(id).await?;
         self.hooks.nodes_changed();
         Ok(())
@@ -2109,6 +2152,9 @@ fn hhmmss_local(ms: i64) -> String {
         secs % 60
     )
 }
+
+/// Health's Docker block of a macOS node (no Docker there; slots run under launchd).
+pub const NATIVE_NO_DOCKER: &str = "macOS 原生节点不使用 Docker";
 
 /// Remote slot directory (`remoteSlotDir(host, vmId)`).
 pub fn remote_slot_dir(host: &NodeHost, vm_id: &str) -> String {

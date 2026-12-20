@@ -1013,6 +1013,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         vm2_cluster::manager::ManagerConfig {
             socket_dir,
             public_ip: public_ip.clone(),
+            darwin_payload_dir: vm2_cluster::native_slot::native_payload_dir(
+                env.get("KIN_DARWIN_PAYLOAD_DIR"),
+                &project_root,
+            ),
         },
         node_hooks.clone(),
     );

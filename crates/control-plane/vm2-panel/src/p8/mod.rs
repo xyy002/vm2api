@@ -64,6 +64,16 @@ pub trait SlotLicenses: Send + Sync {
     ) -> Result<Value, LicenseFailure>;
     /// `distributeCragUniversalGrant(projectRoot)`.
     async fn distribute_universal(&self);
+    /// Read the macOS node's `IOPlatformUUID` and remember it for the slot's machine code.
+    async fn refresh_native_platform(&self, vm: &Value) -> Result<(), String> {
+        let _ = vm;
+        Err("macOS native nodes are not wired".into())
+    }
+    /// Copy the slot's L1 files to its macOS node.
+    async fn publish_native_license(&self, vm: &Value) -> Result<(), String> {
+        let _ = vm;
+        Err("macOS native nodes are not wired".into())
+    }
 }
 
 /// A thrown license failure: `CragLicenseError` (typed, carries its message) or any other coded

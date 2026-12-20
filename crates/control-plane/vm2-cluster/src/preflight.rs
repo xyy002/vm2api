@@ -2,7 +2,7 @@
 //! architecture / memory, `/dev/kvm` for KVM slots, the private slot tree `<root>/vms`
 //! (created 0700 — preflight is what makes a fresh node usable), free disk, root / sudo for
 //! iptables, swap, and whether the slot image is present (a missing tag is only a warning:
-//! slot creation builds it).
+//! slot creation builds it). macOS nodes get `preflight_darwin` instead (launchd, payload).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,12 +76,7 @@ pub async fn preflight_node(
         }
     };
     if mgr.node_platform(node_id).await == "darwin" {
-        add(
-            "runtime",
-            false,
-            "error",
-            "macOS 原生节点不受 Rust 控制面支持".into(),
-        );
+        preflight_darwin(mgr, node_id, &conn, input, &mut checks).await;
         return result(&checks, &image);
     }
     let docker = crate::docker_ssh::node_engine(&conn, "");
@@ -314,6 +309,179 @@ pub async fn preflight_node(
         Ok(_) => {}
     }
     result(&checks, &image)
+}
+
+const DARWIN_SLOT_CHECKS: &str = concat!(
+    "echo \"arch $(uname -m)\"\n",
+    "echo \"macos $(sw_vers -productVersion 2>/dev/null)\"\n",
+    "u=$(id -u); if launchctl print \"gui/$u\" >/dev/null 2>&1; then echo \"domain gui/$u\"; else echo \"domain none\"; fi\n",
+    "echo \"mem $(sysctl -n hw.memsize)\"\n",
+    // `sleep 0` = system sleep off; a sleeping Mac drops its SSH link and every slot on it.
+    "echo \"sleep $(pmset -g 2>/dev/null | awk '$1==\"sleep\"{print $2; exit}')\"",
+);
+
+/// `preflightDarwin`: no Docker or image on a macOS node; the launchd domain, the darwin CRAG
+/// payload, the socket path length and the sleep policy decide instead.
+async fn preflight_darwin(
+    mgr: &Arc<ClusterManager>,
+    node_id: &str,
+    conn: &crate::ssh::link::Conn,
+    input: &PreflightInput<'_>,
+    checks: &mut Vec<Value>,
+) {
+    let mut add = |id: &str, ok: bool, level: &str, message: String| {
+        checks.push(json!({"id": id, "ok": ok, "level": level, "message": message}));
+    };
+    if input.runtime_kvm {
+        add(
+            "runtime",
+            false,
+            "error",
+            "macOS 原生节点不运行 KVM 槽位".into(),
+        );
+    }
+    let s = &*conn.session;
+    let mut facts = std::collections::BTreeMap::<String, String>::new();
+    match run_remote(
+        s,
+        DARWIN_SLOT_CHECKS,
+        Some(Duration::from_millis(15_000)),
+        None,
+    )
+    .await
+    {
+        Ok(out) => {
+            for line in out.split('\n') {
+                if let Some((k, v)) = line.split_once(' ').filter(|(k, _)| !k.is_empty()) {
+                    facts.insert(k.to_string(), v.trim().to_string());
+                }
+            }
+        }
+        Err(e) => add(
+            "macos",
+            false,
+            "error",
+            format!("读取 macOS 信息失败：{}", e.message),
+        ),
+    }
+    if let Some(arch) = facts.get("arch") {
+        add(
+            "arch",
+            arch == "arm64",
+            "error",
+            format!("架构 {arch}（macOS 原生槽位只支持 Apple Silicon）"),
+        );
+    }
+    if let Some(domain) = facts.get("domain") {
+        let ok = domain != "none";
+        let msg = if ok {
+            match facts.get("macos").filter(|v| !v.is_empty()) {
+                Some(v) => format!("launchd 域 {domain}（macOS {v}）"),
+                None => format!("launchd 域 {domain}"),
+            }
+        } else {
+            crate::native_slot::LAUNCHD_GUI_REQUIRED.to_string()
+        };
+        add("launchd", ok, "error", msg);
+    }
+    if let Some(mem) = facts.get("mem") {
+        let total = mem.parse::<f64>().unwrap_or(0.0);
+        add(
+            "memory",
+            total >= parse_memory_bytes(input.slot_memory),
+            "warn",
+            format!(
+                "内存 {}，单槽建议 {}（launchd 不限制内存）",
+                gib(total),
+                input.slot_memory
+            ),
+        );
+    }
+    if let Some(sleep) = facts.get("sleep") {
+        let off = sleep == "0";
+        add(
+            "sleep",
+            off,
+            "warn",
+            if off {
+                "系统不会自动休眠".into()
+            } else {
+                "系统会自动休眠：休眠期间节点离线、槽位不接请求（建议 sudo pmset -a sleep 0）"
+                    .into()
+            },
+        );
+    }
+    let host = match mgr.remote_host(node_id).await {
+        Ok(h) => {
+            let vms = format!("{}/vms", h.root);
+            let script = format!(
+                "umask 077 && mkdir -p {v} && chmod 700 {r} {v} && test -w {v}",
+                v = shell_quote(&vms),
+                r = shell_quote(&h.root)
+            );
+            match run_remote(s, &script, Some(Duration::from_millis(15_000)), None).await {
+                Ok(_) => {
+                    add("hostd", true, "error", format!("槽位目录 {vms}"));
+                    // Slot ids the panel generates are short; leave room for 32 characters.
+                    let sock = format!("{vms}/{}/run/kernel.sock", "x".repeat(32));
+                    add(
+                        "socket_path",
+                        sock.len() <= crate::native_slot::DARWIN_SUN_PATH_MAX,
+                        "error",
+                        format!("套接字路径长度 {} 字节（macOS 上限 103）", sock.len()),
+                    );
+                    Some(h)
+                }
+                Err(e) => {
+                    add(
+                        "hostd",
+                        false,
+                        "error",
+                        format!("槽位目录不可写：{}", e.message),
+                    );
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            add(
+                "hostd",
+                false,
+                "error",
+                format!("槽位目录不可写：{}", e.message),
+            );
+            None
+        }
+    };
+    if let Some(h) = host {
+        let script = format!("df -Pk {} | awk 'NR==2{{print $4}}'", shell_quote(&h.root));
+        match run_remote(s, &script, Some(Duration::from_millis(15_000)), None).await {
+            Ok(out) => {
+                let free = out.trim().parse::<f64>().unwrap_or(f64::NAN);
+                add(
+                    "disk",
+                    free >= MIN_DISK_KB,
+                    "warn",
+                    format!("可用磁盘 {}", gib(free * 1024.0)),
+                );
+            }
+            Err(e) => add(
+                "disk",
+                false,
+                "warn",
+                format!("无法读取磁盘：{}", e.message),
+            ),
+        }
+    }
+    match crate::native_slot::load_native_payload(mgr.darwin_payload_dir()).await {
+        Ok(p) => add(
+            "payload",
+            true,
+            "error",
+            format!("darwin/arm64 CRAG 产物 {}", p.digest),
+        ),
+        Err(e) => add("payload", false, "error", e.message),
+    }
 }
 
 /// A failed preflight as the migration reports it.

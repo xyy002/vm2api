@@ -1,5 +1,5 @@
 //! vm2d cluster nodes (plan S10): remote machines that host slots, reached over one long-lived
-//! SSH connection per node. macOS native nodes are dropped (user decision 12-10).
+//! SSH connection per node. macOS nodes run CRAG slots only, as launchd jobs ([`native_slot`]).
 //!
 //! | Node (2.0.148.2, `src/lib/cluster`) | here |
 //! |---|---|
@@ -29,6 +29,7 @@
 //! | `rust-kernel-supervisor.mjs` NODE_CLAUDE_SETUP_PY (S10b) | [`node_setup`] |
 //! | `docker-remote.mjs` buildCreateSpec / createAndStartContainer / containerAction / removeContainer / containerLogs / dockerInfo (C1x) | [`node_containers`] |
 //! | `local-status.mjs`, `cluster-manager.mjs` localStatus (C1x) | [`local_status`] |
+//! | `native-slot.mjs`, `native-payload.mjs` (CRAG slots only) | [`native_slot`] |
 //!
 //! ## Wiring (vm2d / panel package P7)
 //!
@@ -106,6 +107,7 @@ pub mod local_status;
 pub mod manager;
 pub mod migration;
 pub mod migration_remote;
+pub mod native_slot;
 pub mod node_boot;
 pub mod node_containers;
 pub mod node_edit;

@@ -1,7 +1,8 @@
 //! Streams to Unix sockets on a node (`ssh-link.mjs:162-430`): the SSH `direct-streamlocal`
 //! channel first; sshd builds that refuse it fall back to an exec channel bridging the socket
 //! with a tool the node has (`docker system dial-stdio` for the Docker socket, else socat,
-//! else `nc -N -U`). The working transport is remembered per connection, purpose and path.
+//! else `nc -N -U`, else macOS `nc -U`). The working transport is remembered per connection,
+//! purpose and path.
 //! Exec bridges hold one SSH session each, so they are rationed per connection (sshd's
 //! MaxSessions is 10): at most 6 bridges, long-lived ones (relays) at most 5, 6 waiters, 10 s.
 
@@ -83,6 +84,8 @@ pub enum Transport {
     DockerDialStdio,
     Socat,
     Nc,
+    /// macOS `nc`: its `-N` is `-N num_probes`, not OpenBSD's shutdown-on-EOF.
+    NcDarwin,
 }
 
 impl Transport {
@@ -92,6 +95,7 @@ impl Transport {
             Transport::DockerDialStdio => "docker-dial-stdio",
             Transport::Socat => "socat",
             Transport::Nc => "nc",
+            Transport::NcDarwin => "nc-darwin",
         }
     }
     /// The exec command of a bridge (`execUnixStream`).
@@ -101,6 +105,9 @@ impl Transport {
             Transport::DockerDialStdio => "exec docker system dial-stdio".into(),
             Transport::Socat => format!("exec socat - UNIX-CONNECT:{q}"),
             Transport::Nc | Transport::Streamlocal => format!("exec nc -N -U {q}"),
+            // Without OpenBSD's `-N`, an EOF on stdin ends the whole stream; the relays never
+            // half-close (HTTP request/response on one connection), so that does not bite.
+            Transport::NcDarwin => format!("exec nc -U {q}"),
         }
     }
 }
@@ -111,9 +118,10 @@ pub struct BridgeTools {
     pub docker: bool,
     pub socat: bool,
     pub nc: bool,
+    pub nc_darwin: bool,
 }
 
-pub const PROBE_TOOLS_COMMAND: &str = "command -v docker socat nc 2>/dev/null; if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -e \" -N\"; then echo nc-N; fi";
+pub const PROBE_TOOLS_COMMAND: &str = "command -v docker socat nc 2>/dev/null; if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -e \" -N\"; then echo nc-N; fi; if [ \"$(uname -s)\" = Darwin ] && command -v nc >/dev/null 2>&1; then echo nc-darwin; fi";
 
 /// `has(n)`: a line equal to `n` or ending in `/n`.
 pub fn parse_bridge_tools(out: &str) -> BridgeTools {
@@ -125,6 +133,7 @@ pub fn parse_bridge_tools(out: &str) -> BridgeTools {
         docker: has("docker"),
         socat: has("socat"),
         nc: has("nc-N"),
+        nc_darwin: has("nc-darwin"),
     }
 }
 
@@ -370,6 +379,9 @@ pub async fn connect_unix_socket(
     if tools.nc {
         order.push(Transport::Nc);
     }
+    if tools.nc_darwin {
+        order.push(Transport::NcDarwin);
+    }
     for t in order {
         match exec_unix_stream(s, b, t, socket_path, opts.long, deadline).await {
             Ok(io) => {
@@ -456,4 +468,30 @@ async fn exec_unix_stream(
         io: ch.io,
         _slot: slot,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_nc_is_its_own_bridge() {
+        // `PROBE_TOOLS_COMMAND` on macOS 26: its `nc -h` lists `-N num_probes` after a tab.
+        let t = parse_bridge_tools("/usr/bin/nc\nnc-darwin\n");
+        assert_eq!(
+            t,
+            BridgeTools {
+                docker: false,
+                socat: false,
+                nc: false,
+                nc_darwin: true,
+            }
+        );
+        assert_eq!(
+            Transport::NcDarwin.command("/a b/kernel.sock"),
+            "exec nc -U '/a b/kernel.sock'"
+        );
+        let linux = parse_bridge_tools("/usr/bin/socat\n/bin/nc\nnc-N\n");
+        assert!(linux.socat && linux.nc && !linux.nc_darwin);
+    }
 }

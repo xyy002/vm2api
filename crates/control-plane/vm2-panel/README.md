@@ -134,6 +134,8 @@ TZ=UTC node $G/gen/p10_dash.mjs "$PWD" "$TMP" $G/p10_dash.json
    subscription refresh (leader-only).
 4. `P8Deps { slots, subscription, shop, gemini_shop, licenses: FsSlotLicenses, kernels:
    KernelDeps::new(SlotKernelOps { lifecycle, catalog, trust, fetch, installer, … }) }`.
+   `FsSlotLicenses.cluster` = the cluster manager: a macOS native slot's licence GET reads the
+   node's `IOPlatformUUID` first, and a CRAGL1 activation is copied to the node.
 5. Outside the panel: wrap slot start in `HostSubscription::with_runtime_admission`, call
    `admit_inference` before a CRAG hop and `resync_slot_binding` on `license_invalid`; slot delete /
    traits reset call `teardown(vm, destroy)` with `teardown_confirmed` only on an Engine 404 (H2).

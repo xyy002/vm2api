@@ -1,9 +1,11 @@
 # vm2-cluster：与 Node 的有意差异
 
-Node 参照：`src/lib/cluster/*.mjs`（2.0.148.2，`native-*` 按用户决定不移植：macOS 原生节点去掉）。
+Node 参照：`src/lib/cluster/*.mjs`（2.0.148.2；`native-*` 只移植 CRAG 槽部分，见 S10-05）。
 黄金样例由 `tests/golden/gen/run.sh` 用工作树里的 Node 源码对「录音假 ssh2 客户端」生成（只用合成数据），Rust 侧对同样脚本的录音假会话（`tests/common/fake_ssh.rs`）逐字段比对。
 
 黄金样例覆盖（全部逐字段相同；S10b 新增 `node_setup.json`、`gate.json`、`images.json`、`node_spec.json`、`node_boot.json`、`node_kernel.json`、`node_edit.json`，Docker 请求经 `fake_docker.mjs` 假守护进程录音、Rust 侧回放）：`ssh.json`（主机指纹 / 退避 / 打开失败名 / 认证计划 / execCollect / shellQuote / 私有目录脚本 / sha256 / 防软链读 / runRemote / SFTP 原子写 / 软链，共 7 组）、`bridge.json`（Unix socket 桥接回落 12 例 + 装 Docker 4 例）、`placement.json`（自动放置全部函数 + 节点表单 + 节点用户信息 + 主机统计）、`migration.json`（冷迁移状态机 17 个场景 × 每步 vm.json、请求校验 20、出口 6、容量 6、传输命令 6 + 助手脚本哈希）、`crag.json`（CRAG 订阅文件投递 9 个场景）。数字按 JS 双精度比较（serde_json 解析个别小数会差 1 ULP，允许 2 ULP）。
+
+`native_slot`（macOS CRAG 槽，S10-05）没有 Node 黄金样例：Node 版跑的是 cli-node + telemetry 双服务，形态不同。它由模块内单元测试覆盖：launchctl print 解析、plist 渲染、Mach-O 判定、产物摘要、套接字路径上限、IOPlatformUUID 解析、拒绝规则、运行时路径回读。
 
 | 编号 | Node 位置 | Node 行为 | Rust 行为 | 理由 |
 |---|---|---|---|---|
@@ -11,7 +13,7 @@ Node 参照：`src/lib/cluster/*.mjs`（2.0.148.2，`native-*` 按用户决定�
 | S10-02 | `execCollect`（`StringDecoder` + JS 字符串截断） | 按 UTF-16 码元截断，截在代理对中间会留下孤立代理项 | 同样按 UTF-16 码元截断；孤立代理项变成 U+FFFD | Rust 字符串不能装孤立代理项；只在 1 MiB 截断点恰好落在 emoji 中间时出现 |
 | S10-03 | `direct-link.mjs:90 dialGate` | 证书钉住、前导写出后立即把 `{ sock, ready }` 交给中继，请求体可以不等 `OK` 就先发（网关缓冲） | `dial_gate` 等到 `OK\n` 才交出流；`OK` 之前失败分两种：前导未发（可回落 SSH）/ 已发（`gate_no_socket` 等） | 少一个往返的优化不影响语义；Rust 中继只在网关确认后转发，失败时一个字节都没过网关，回落 SSH 一定安全 |
 | S10-04 | `direct-link.mjs:264 ensureNodeGate` / `removeNodeGate`、`placement.mjs:182 startSlotImageBuild` / `warmNodeSlotImages` / `pruneStaleSlotImages`、`slot-image.mjs`、`remote-slot.mjs` startRemoteSlot / reloadRemoteSlot、`remote-slot-files.mjs` 推文件 | 节点上建网关容器、在节点上建槽镜像、按节点建槽容器并推送运行文件 | **S10b 已移植**（`gate`、`slot_image`、`node_images`、`node_spec`、`node_boot`、`node_files`、`node_edit`、`node_runtime`、`node_setup`），黄金样例见上；仍未做的见 S10-15（节点共享出口）。打包层（`slotPayload` 文件清单、CRAG 包校验）经 `SlotPayloadSource` / `NodeBootEnv` 由 S6b 提供（S10-11） | 范围 |
-| S10-05 | `cluster-manager.mjs` 各处 `platform === 'darwin'` 分支、`native-*.mjs` | macOS 原生节点（launchd 服务，无 Docker） | 不支持：平台记录照存，`assert_linux_node` 让 Docker 类操作回 409 `native_node_unsupported`（与 Node 对 macOS 节点做 Docker 操作时相同），预检直接判不通过 | 用户决定去掉 macOS 原生节点；线上 0 个 |
+| S10-05 | `cluster-manager.mjs` 各处 `platform === 'darwin'` 分支、`native-*.mjs` | macOS 原生节点（launchd 服务，无 Docker），cli-node 与 CRAG 槽都能跑，内核坏了由看门狗重启 | **只支持 CRAG v2 槽**（`native_slot`）：节点准入走 `preflight_darwin`（arm64、launchd、内存、休眠、hostd、socket 路径长度、磁盘、darwin 包、无 KVM）；槽由 launchd 跑 `crag-v2-core --gateway-worker --config <槽>/run/kernel.json`，darwin 包（`KIN_DARWIN_PAYLOAD_DIR`，默认 `<项目>/payload/darwin-arm64`）按摘要上传到 `<root>/native/<摘要>`（包里的 `claude` 必须认 `BUN_OPTIONS=--preload`，否则内核握手等不到 CTRL_READY；实测 Mac 版 2.1.332/2.1.337 可以，2.1.339 不认）；授权只用 L1 离线码（机器码 = sha256(IOPlatformUUID)，授权文件在 `<槽>/run/crag-license`，0700/0600）。拒绝：Codex、KVM、非 CRAG 数据面、非本机出口、wrap / kin-kernel、Docker 类操作（`assert_linux_node` 409 `native_node_unsupported`）、直连通道、迁移、切内核。没有看门狗重启，进程崩溃由 launchd `KeepAlive` 拉起。到节点 Unix socket 的桥接在 `direct-streamlocal` 被拒（如 InstaBox SSH 网关）时多一个 macOS 回退 `exec nc -U`（macOS `nc` 的 `-N` 是 `-N num_probes`，不能走 Linux 的 `nc -N -U`） | 用户决定 Mac 节点只跑 CRAG 槽；其余形态在 Mac 上没有可用的运行时 |
 | S10-06 | `placement.mjs:360 preflightNode` 的 `arch` 检查 | 只认 `x86_64` / `amd64` | 默认相同（`preflight::AMD64`）；`PreflightInput.arches` 是测试缝，只有本机 arm64 测试节点传 `aarch64` | 测试节点跑在 arm64 Mac 的 Docker 上；生产行为不变 |
 | S10-07 | `cluster-manager.mjs:249 _attach` 的 `onState` 与 `setInterval(_checkHealth, 30s)` / `setInterval(probeDirectLinks, 5s)` | 进程内定时器 | 链路状态钩子照旧在管理器内；两个周期任务以 `health_tick` / `direct_tick` 暴露，由 vm2d 注册到 vm2-jobs（同间隔、单飞） | 架构约定：后台循环统一走 JobRunner |
 | S10-08 | `slot-migration-remote.mjs:184 copyMigrationTree` | `pipeline(sender, receiver)` + `Promise.all`：任一端失败即整体失败，`finally` 里给残留进程发 TERM 并关通道 | 相同语义：任一端非零退出或管道断开即失败，并立刻关闭两端 SSH 通道（russh 无 `signal`，关通道即挂断远端进程）；另加总时限 1830 秒兜底 | 远端 helper 自身已有 `timeout -k 5s 1800s` |

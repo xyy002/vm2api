@@ -2,7 +2,9 @@
 //! existing pieces:
 //!
 //! * `write_worker_files` — vm2-slot `kernel_config::write_worker_files` with
-//!   `node_boot::node_host_shape()` (`transparent: true`, the routing given);
+//!   `node_boot::node_host_shape()` (`transparent: true`, the routing given); a macOS node's CRAG
+//!   slot uses `node_boot::darwin_node_host_shape(paths)` (`write_native_worker_files`);
+//! * `native_crag_license` — vm2-crag records the Mac's `IOPlatformUUID` and returns the L1 files;
 //! * `live_wrap_files` — `pushLiveWrap`'s file list (remote-slot-files.mjs:412-447) from
 //!   vm2-kernelops' `WrapFiles` (`describeKernelPayload`, `cliPayloadPath`, `glibc239/`);
 //! * `crag_payload` — [`crag_slot_payload`] (`cragSlotPayload`, slot-image.mjs:56-108) over
@@ -260,19 +262,13 @@ impl HostNodeBootEnv {
     fn ctx_routing(&self) -> JsValue {
         vm2_slot::json_bridge::from_serde(&(self.routing)())
     }
-}
 
-impl NodeBootEnv for HostNodeBootEnv {
-    fn env(&self) -> &SlotEnv {
-        &self.env
-    }
-    fn project_root(&self) -> PathBuf {
-        self.project_root.clone()
-    }
-    fn routing(&self) -> JsValue {
-        self.ctx_routing()
-    }
-    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String> {
+    /// `writeWorkerFiles(vm, projectRoot, { transparent: true, routing })` for one node shape.
+    fn write_worker_files_on(
+        &self,
+        vm: &JsValue,
+        host: vm2_slot::kernel_config::HostShape,
+    ) -> Result<(), String> {
         let root = self.project_root.to_string_lossy().to_string();
         let routing = self.ctx_routing();
         let ctx = vm2_slot::kernel_config::KernelCtx {
@@ -288,7 +284,7 @@ impl NodeBootEnv for HostNodeBootEnv {
             dev_kvm: false,
             vhost_vsock_usable: false,
             crag_claude_version: crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
-            host: vm2_cluster::node_boot::node_host_shape(),
+            host,
             privilege: vm2_slot::runfiles::Privilege::current(),
         };
         let owner = vm2_slot::owner::runtime_file_owner(vm, &self.env);
@@ -307,6 +303,41 @@ impl NodeBootEnv for HostNodeBootEnv {
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+}
+impl NodeBootEnv for HostNodeBootEnv {
+    fn env(&self) -> &SlotEnv {
+        &self.env
+    }
+    fn project_root(&self) -> PathBuf {
+        self.project_root.clone()
+    }
+    fn routing(&self) -> JsValue {
+        self.ctx_routing()
+    }
+    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String> {
+        self.write_worker_files_on(vm, vm2_cluster::node_boot::node_host_shape())
+    }
+    fn write_native_worker_files(
+        &self,
+        vm: &JsValue,
+        paths: &vm2_slot::kernel_config::DarwinCragPaths,
+    ) -> Result<(), String> {
+        self.write_worker_files_on(vm, vm2_cluster::node_boot::darwin_node_host_shape(paths))
+    }
+    fn native_crag_license(
+        &self,
+        vm: &JsValue,
+        platform_uuid: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let v = to_serde(vm);
+        let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+        self.license
+            .store_native_platform_uuid(id, platform_uuid)
+            .map_err(|e| e.code.clone())?;
+        self.license
+            .native_license_files(&v)
+            .map_err(|e| e.code.clone())
     }
     fn live_wrap_files(&self, required: bool) -> Result<Option<Vec<BinFile>>, (String, String)> {
         live_wrap_files(&self.wrap, required)

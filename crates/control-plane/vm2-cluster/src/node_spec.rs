@@ -63,7 +63,7 @@ fn s(vm: &JsValue, k: &str) -> String {
 
 // ---- small predicates ---------------------------------------------------------------------------
 
-/// `vmNodeId(vm)` present and Linux (macOS nodes are not supported, S10-05).
+/// `vmNodeId(vm)` present (macOS slots are routed to `native_slot` before these specs, S10-05).
 fn has_node(vm: &JsValue) -> bool {
     vm.get("node_id").is_some_and(JsValue::truthy)
 }

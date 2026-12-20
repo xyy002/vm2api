@@ -51,7 +51,7 @@ pub trait DataplaneOps: Send + Sync {
         ids: &'a [String],
         routing: &'a Value,
     ) -> vm2_crag::subscription::BoxFut<'a, Value>;
-    /// `isNativeNodeVm(desired)` (macOS native nodes: never in vm2d).
+    /// `isNativeNodeVm(desired)` (a slot on a macOS native node).
     fn is_native_node(&self, _vm: &Value) -> bool {
         false
     }
@@ -198,18 +198,19 @@ impl DataplaneSwitch {
             inf.insert("dataplane".into(), json!(value));
             next["inference"] = Value::Object(inf);
         }
-        if restart {
-            for id in &ids {
-                let vm = self.read(id).unwrap_or(Value::Null);
-                let desired = if all {
-                    vm.clone()
-                } else {
-                    with_dataplane(&vm, value)
-                };
-                if resolve(&desired, &next) == "crag" && self.ops.is_native_node(&desired) {
-                    return err(400, "remote_unsupported", "CRAG 切核暂不支持 macOS 原生槽");
-                }
+        // Both paths persist the new dataplane, so a macOS slot is refused either way.
+        for id in &ids {
+            let vm = self.read(id).unwrap_or(Value::Null);
+            let desired = if all {
+                vm.clone()
+            } else {
+                with_dataplane(&vm, value)
+            };
+            if resolve(&desired, &next) != "crag" && self.ops.is_native_node(&desired) {
+                return err(400, "remote_unsupported", "macOS 原生槽只运行 CRAG");
             }
+        }
+        if restart {
             // Maintenance around every running target, outermost first (Node builds the
             // `switchAll` wrapper chain from the reversed id list).
             let mut held: Vec<(String, String, Option<JsValue>)> = Vec::new();
