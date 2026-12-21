@@ -70,6 +70,9 @@ pub fn default_slot_owner(vm: &Value) -> (u32, u32) {
 /// `slotRuntimeOwner(vm)` → (uid, gid).
 pub type OwnerFn = Arc<dyn Fn(&Value) -> (u32, u32) + Send + Sync>;
 
+/// Node id → its stored platform (`darwin` | `linux`).
+pub type NodePlatformFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Construction parameters of [`FsLicense`].
 #[derive(Clone)]
 pub struct FsLicenseConfig {
@@ -85,7 +88,7 @@ pub struct FsLicenseConfig {
     pub device_activation_url: String,
     /// The stored platform of a cluster node (`darwin` | `linux`), for records that do not
     /// carry `node_platform`. `None` = only the record decides.
-    pub node_platform: Option<Arc<dyn Fn(&str) -> String + Send + Sync>>,
+    pub node_platform: Option<NodePlatformFn>,
     /// `KIN_DARWIN_CRAG_LICENSE=off`: macOS node slots run an unlicensed CRAG core, so they
     /// need no L1 and none is published to the node.
     pub native_darwin_unlicensed: bool,
