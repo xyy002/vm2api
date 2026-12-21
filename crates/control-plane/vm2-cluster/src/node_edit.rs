@@ -101,7 +101,7 @@ pub fn merge_node_edit(node: &Value, secrets: &NodeSecrets, patch: &Value) -> Cl
         next.insert(k.clone(), v.clone());
     }
     let auth = next.get("auth_type").and_then(Value::as_str).unwrap_or("");
-    if auth != "password" && auth != "key" {
+    if auth != "password" && auth != "key" && auth != "none" {
         return Err(ClusterError::new(
             400,
             "invalid_auth_type",
@@ -122,6 +122,13 @@ pub fn merge_node_edit(node: &Value, secrets: &NodeSecrets, patch: &Value) -> Cl
                 "切换认证方式时请填写新密码",
             ));
         }
+        next.insert("private_key".into(), Value::Null);
+        next.insert("passphrase".into(), Value::Null);
+    } else if auth == "none" {
+        if has("password") || has("private_key") || has("passphrase") {
+            return Err(bad("免密钥认证不能提交密码或私钥字段"));
+        }
+        next.insert("password".into(), Value::Null);
         next.insert("private_key".into(), Value::Null);
         next.insert("passphrase".into(), Value::Null);
     } else {
@@ -339,4 +346,46 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_node() -> (Value, NodeSecrets) {
+        (
+            json!({ "id": "n1", "auth_type": "key", "updated_at": "v1" }),
+            NodeSecrets {
+                password: None,
+                private_key: Some("KEY".into()),
+                passphrase: Some("pp".into()),
+            },
+        )
+    }
+
+    #[test]
+    fn switch_to_none_clears_every_secret() {
+        let (node, secrets) = key_node();
+        let next = merge_node_edit(
+            &node,
+            &secrets,
+            &json!({ "expected_updated_at": "v1", "auth_type": "none" }),
+        )
+        .unwrap();
+        assert_eq!(next["auth_type"], "none");
+        assert!(next["password"].is_null());
+        assert!(next["private_key"].is_null());
+        assert!(next["passphrase"].is_null());
+    }
+
+    #[test]
+    fn none_rejects_submitted_secrets() {
+        let (node, secrets) = key_node();
+        for field in ["password", "private_key", "passphrase"] {
+            let mut patch = json!({ "expected_updated_at": "v1", "auth_type": "none" });
+            patch[field] = json!("x");
+            let err = merge_node_edit(&node, &secrets, &patch).unwrap_err();
+            assert_eq!(err.code, "invalid_node_patch");
+        }
+    }
 }

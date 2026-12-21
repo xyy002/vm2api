@@ -6,6 +6,9 @@ export type ClusterLinkState =
 /** linux：槽位是 Docker 容器；darwin：Apple Silicon Mac，槽位是 launchd 服务、不用 Docker。 */
 export type ClusterNodePlatform = 'linux' | 'darwin'
 
+/** none：SSH `none` 认证，用户名本身就是访问令牌（如 InstaBox 的 `ssh ibssh_…@host`），不保存任何凭证。 */
+export type ClusterAuthType = 'key' | 'password' | 'none'
+
 export type ClusterNodeCreator = {
   source: 'session' | 'master_key'
   user_id: string | null
@@ -18,7 +21,7 @@ export type ClusterApiNode = {
   host: string
   port: number
   username: string
-  auth_type: 'key' | 'password'
+  auth_type: ClusterAuthType
   host_key_alg: string
   host_key_sha256: string
   jump_node_id: string | null
@@ -154,7 +157,7 @@ export type ClusterNodeInput = {
   host: string
   port: number
   username: string
-  auth_type: 'key' | 'password'
+  auth_type: ClusterAuthType
   private_key?: string
   passphrase?: string
   password?: string
@@ -178,7 +181,7 @@ export type ClusterNodePatch = {
   host?: string
   port?: number
   username?: string
-  auth_type?: 'key' | 'password'
+  auth_type?: ClusterAuthType
   private_key?: string
   passphrase?: string
   password?: string

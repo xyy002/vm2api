@@ -308,11 +308,19 @@ function NodeEditForm({
                 <SelectContent>
                   <SelectItem value='key'>私钥</SelectItem>
                   <SelectItem value='password'>密码</SelectItem>
+                  <SelectItem value='none'>免密钥（令牌用户名）</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className='space-y-2 sm:col-span-2'>
-              {draft.authType === base.auth_type ? (
+              {draft.authType === 'none' ? (
+                <p className='text-xs text-muted-foreground'>
+                  不保存密码或私钥，用户名本身就是访问令牌。
+                  {usernameLocked
+                    ? '节点上有槽位时不能改用户名，换令牌前要先迁走或删除这些槽位。'
+                    : '换令牌时直接修改 SSH 用户。'}
+                </p>
+              ) : draft.authType === base.auth_type ? (
                 <label className='flex items-center gap-2 text-sm'>
                   <input
                     type='checkbox'
@@ -335,7 +343,8 @@ function NodeEditForm({
                   切换认证方式需要填写新凭证。
                 </p>
               )}
-              {draft.replaceCredentials || draft.authType !== base.auth_type ? (
+              {draft.authType === 'none' ? null : draft.replaceCredentials ||
+                draft.authType !== base.auth_type ? (
                 draft.authType === 'key' ? (
                   <>
                     <Label htmlFor='node-edit-key'>新私钥</Label>

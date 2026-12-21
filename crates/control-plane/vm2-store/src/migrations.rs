@@ -1,6 +1,6 @@
 //! PostgreSQL migration runner, behaviourally identical to `src/lib/db/pg/migrations-runner.mjs`
 //! (`applyPgMigrations`), so Node and Rust share one database and either can start after the
-//! other. The SQL files (001..038) are embedded byte for byte straight from the single source
+//! other. The SQL files (001..039) are embedded byte for byte straight from the single source
 //! `migrations/` (`build.rs` fails the build when the embedded list and that
 //! directory disagree; the Docker builder stages copy the directory):
 //! - ledger `schema_migrations(version TEXT PK, name, checksum, applied_at TEXT)`;

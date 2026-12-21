@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type {
   ClusterApiNode,
+  ClusterAuthType,
   ClusterNodeInput,
   ClusterProbeResult,
 } from '@/types/panel-cluster'
@@ -28,6 +29,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { jsonBody } from '@/features/cluster/queries'
+import { parseSshCommand } from '@/features/cluster/ssh-command'
 
 const NO_JUMP = '__direct__'
 
@@ -36,7 +38,7 @@ type Form = {
   host: string
   port: string
   username: string
-  authType: 'key' | 'password'
+  authType: ClusterAuthType
   privateKey: string
   passphrase: string
   password: string
@@ -67,7 +69,9 @@ function toInput(form: Form): ClusterNodeInput {
           private_key: form.privateKey,
           passphrase: form.passphrase || undefined,
         }
-      : { password: form.password }),
+      : form.authType === 'password'
+        ? { password: form.password }
+        : {}),
     jump_node_id: form.jumpNodeId === NO_JUMP ? null : form.jumpNodeId,
   }
 }
@@ -89,13 +93,31 @@ export function JoinVpsDialog({
 }) {
   const [form, setForm] = useState<Form>(EMPTY)
   const [probe, setProbe] = useState<ClusterProbeResult | null>(null)
+  const [command, setCommand] = useState('')
 
   useEffect(() => {
     if (!open) {
       setForm(EMPTY)
       setProbe(null)
+      setCommand('')
     }
   }, [open])
+
+  // A pasted login line carries no secret, so it can only be a token login (SSH `none`);
+  // the operator can still switch to a key or password afterwards.
+  const pasteCommand = (text: string) => {
+    setCommand(text)
+    const target = parseSshCommand(text)
+    if (!target) return
+    setForm((cur) => ({
+      ...cur,
+      host: target.host,
+      port: String(target.port ?? 22),
+      username: target.username,
+      authType: 'none',
+    }))
+    setProbe(null)
+  }
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => {
     setForm((cur) => ({ ...cur, [key]: value }))
@@ -140,7 +162,9 @@ export function JoinVpsDialog({
   const secretReady =
     form.authType === 'key'
       ? form.privateKey.trim().length > 0
-      : form.password.length > 0
+      : form.authType === 'password'
+        ? form.password.length > 0
+        : true
   const canProbe =
     form.host.trim().length > 0 &&
     form.username.trim().length > 0 &&
@@ -159,11 +183,29 @@ export function JoinVpsDialog({
         </DialogHeader>
 
         <div className='grid grid-cols-6 gap-3'>
+          <div className='col-span-6 space-y-1.5'>
+            <Label htmlFor='cluster-command'>粘贴 SSH 命令（可选）</Label>
+            {/* A textarea keeps the newlines of a pasted `\`-continued command; an input turns them into spaces. */}
+            <Textarea
+              id='cluster-command'
+              autoFocus
+              rows={1}
+              spellCheck={false}
+              className='min-h-9 font-mono text-xs'
+              placeholder='ssh -p 2222 ibssh_…@ssh.instabox.sh'
+              value={command}
+              onChange={(e) => pasteCommand(e.target.value)}
+            />
+            {command.trim() && !parseSshCommand(command) ? (
+              <p className='text-xs text-muted-foreground'>
+                没有识别出 用户@主机，请直接填写下方字段。
+              </p>
+            ) : null}
+          </div>
           <div className='col-span-4 space-y-1.5'>
             <Label htmlFor='cluster-host'>主机</Label>
             <Input
               id='cluster-host'
-              autoFocus
               autoComplete='off'
               spellCheck={false}
               placeholder='203.0.113.12 或 vps.example.net'
@@ -209,9 +251,15 @@ export function JoinVpsDialog({
               <TabsList>
                 <TabsTrigger value='key'>私钥</TabsTrigger>
                 <TabsTrigger value='password'>密码</TabsTrigger>
+                <TabsTrigger value='none'>免密钥</TabsTrigger>
               </TabsList>
             </Tabs>
-            {form.authType === 'key' ? (
+            {form.authType === 'none' ? (
+              <p className='text-xs text-muted-foreground'>
+                不发送密码或私钥，用户名本身就是访问令牌，例如 InstaBox 的 ssh
+                ibssh_…@ssh.instabox.sh。令牌等同密码，过期或被撤销后节点会连不上。
+              </p>
+            ) : form.authType === 'key' ? (
               <div className='space-y-2'>
                 <Textarea
                   aria-label='私钥'

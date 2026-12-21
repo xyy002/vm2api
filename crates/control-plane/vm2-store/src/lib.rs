@@ -18,7 +18,7 @@
 //! - [`usage_logs_view`]: keyset-paginated `usage_logs` reads for the log page.
 //!
 //! - [`migrations`]: the `migrations-runner.mjs` executor over the embedded
-//!   `migrations/` set (001..038), on one unpooled session
+//!   `migrations/` set (001..039), on one unpooled session
 //!   ([`pool::connect_direct`]); the only DDL this crate runs.
 //!
 //! The schema is owned by `migrations/`; this crate builds no connection pool:

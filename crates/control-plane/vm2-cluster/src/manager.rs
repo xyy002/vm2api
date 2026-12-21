@@ -78,10 +78,10 @@ pub fn parse_node_input(input: &Value, require_host_key: bool) -> ClusterResult<
     if crate::ssh::text::js_len(&label) > 64 {
         return Err(ClusterError::new(400, "invalid_label", "备注过长"));
     }
-    let auth_type = if input.get("auth_type").and_then(Value::as_str) == Some("password") {
-        "password"
-    } else {
-        "key"
+    let auth_type = match input.get("auth_type").and_then(Value::as_str) {
+        Some("password") => "password",
+        Some("none") => "none",
+        _ => "key",
     };
     let password = (auth_type == "password").then(|| s("password"));
     let private_key =
@@ -2127,4 +2127,30 @@ pub fn remote_slot_owner(host: &NodeHost, slot_owner: (u32, u32)) -> (u32, u32) 
 /// `path.dirname` of a local relay path (for tests).
 pub fn parent(p: &Path) -> PathBuf {
     p.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn none_auth_needs_no_secret_and_drops_submitted_ones() {
+        let spec = parse_node_input(
+            &json!({
+                "host": "ssh.instabox.sh",
+                "port": 2222,
+                "username": "ibssh_example0token0placeholder00",
+                "auth_type": "none",
+                "password": "ignored",
+                "private_key": "ignored",
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(spec.auth_type, "none");
+        assert_eq!(spec.port, 2222);
+        assert_eq!(spec.password, None);
+        assert_eq!(spec.private_key, None);
+        assert_eq!(spec.passphrase, None);
+    }
 }
