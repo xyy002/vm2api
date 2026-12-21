@@ -69,6 +69,7 @@ const LICENSE_LABELS: Record<CragLicenseStatus['status'], string> = {
   not_yet_valid: '尚未生效',
   invalid: '授权无效',
   unconfigured: '未配置',
+  disabled: '未启用授权',
 }
 
 const VM_STATUS: Record<string, string> = {

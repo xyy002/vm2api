@@ -6,16 +6,22 @@
 //! Node layout (the SSH user's HOME, no sudo):
 //!
 //! ```text
-//! <root>/native/<digest>/{crag-v2-core,claude[,crag_cc_shm.node][,protocol_spec.json]}   payload, shared by slots
+//! <root>/native/<digest>/{crag-v2-core,claude[,crag_cc_shm.node][,kin-proxy][,protocol_spec.json]}   payload, shared by slots
 //! <root>/vms/<id>/cli-home   HOME and work dir of the kernel
 //! <root>/vms/<id>/claude     CLAUDE_CONFIG_DIR (credentials, settings)
-//! <root>/vms/<id>/run        kernel.json, worker.json, token, kernel.sock, crag-license/
+//! <root>/vms/<id>/run        kernel.json, worker.json, token, kernel.sock, crag-license/,
+//!                            kin-proxy.{json,port} when bound to a SOCKS5 / HTTP exit
 //! <root>/vms/<id>/{logs,tmp,launchd}
 //! ```
 //!
 //! The plist stays inside the slot tree, not in `~/Library/LaunchAgents`, so launchd never loads
 //! a second copy at login. Jobs live in the `gui/<uid>` domain, which exists only while the SSH
 //! user is logged in at the console (a headless Mac mini needs automatic login).
+//!
+//! A slot bound to a SOCKS5 / HTTP exit gets a second job, `kin-proxy` listening on a loopback
+//! port (explicit HTTP CONNECT) that forwards to the exit. kernel.json names that port with
+//! `proxy_required`, and CRAG puts every Claude process under a Seatbelt profile that allows no
+//! outbound connection except that port and the slot's Unix sockets.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -61,6 +67,17 @@ pub const LAUNCHD_GUI_REQUIRED: &str =
 pub const NATIVE_PAYLOAD_FILES: [&str; 2] = ["crag-v2-core", "claude"];
 /// The shared-memory addon of the `native_shm` transport (used when the build ships it).
 pub const SHM_ADDON: &str = "crag_cc_shm.node";
+/// The per-slot forwarder of a slot bound to a SOCKS5 / HTTP exit (optional in the payload; a
+/// payload without it only runs slots on the node's own network).
+pub const KIN_PROXY: &str = "kin-proxy";
+/// What a `crag-v2-core` that enforces the egress lock for `proxy_required` carries (and prints
+/// with `--print-capabilities`). Searched in the binary, never executed on the control plane.
+pub const EGRESS_LOCK_CAPABILITY: &str = "darwin_egress_lock_v1";
+/// Loopback ports for slot forwarders, below the macOS ephemeral range (49152+).
+pub const PROXY_PORT_FIRST: u16 = 38000;
+pub const PROXY_PORT_LAST: u16 = 38999;
+const PROXY_PORT_FILE: &str = "kin-proxy.port";
+const PROXY_CONFIG_FILE: &str = "kin-proxy.json";
 /// Protocol spec the kernel loads instead of its embedded one (`CRAG_PROTOCOL_SPEC_PATH`).
 /// CRAG 6.0.38+ embeds a spec for a Claude release whose darwin build cannot load the preload
 /// adapter, so a Mac payload pins the spec of the Claude it ships.
@@ -121,6 +138,8 @@ pub struct NativePayload {
     pub files: Vec<(String, PathBuf)>,
     /// First 16 hex of the content digest; names the node-side directory.
     pub digest: String,
+    /// `crag-v2-core` carries [`EGRESS_LOCK_CAPABILITY`].
+    pub egress_lock: bool,
 }
 
 impl NativePayload {
@@ -129,7 +148,9 @@ impl NativePayload {
     }
 }
 
-static DIGESTS: LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
+type DigestMemo = (String, String, bool);
+
+static DIGESTS: LazyLock<Mutex<HashMap<PathBuf, DigestMemo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn missing(name: &str, src: &Path) -> ClusterError {
@@ -162,15 +183,17 @@ fn valid_protocol_spec(src: &Path, len: u64) -> bool {
 }
 
 /// `describeNativePayload`: every binary must be an arm64 Mach-O and an optional
-/// [`PROTOCOL_SPEC`] a JSON spec naming its `claude_version`; the digest is cached on the
-/// files' path, size and mtime so a large `claude` is hashed once per build.
+/// [`PROTOCOL_SPEC`] a JSON spec naming its `claude_version`; the digest (and whether the
+/// kernel enforces the egress lock) is cached on the files' path, size and mtime so a large
+/// `claude` is hashed once per build.
 pub fn describe_native_payload(dir: &Path) -> ClusterResult<NativePayload> {
     let mut files = Vec::new();
     let mut key = Vec::new();
-    let names = NATIVE_PAYLOAD_FILES
-        .iter()
-        .map(|n| (*n, true))
-        .chain([(SHM_ADDON, false), (PROTOCOL_SPEC, false)]);
+    let names = NATIVE_PAYLOAD_FILES.iter().map(|n| (*n, true)).chain([
+        (SHM_ADDON, false),
+        (KIN_PROXY, false),
+        (PROTOCOL_SPEC, false),
+    ]);
     for (name, required) in names {
         let src = dir.join(name);
         let st = match std::fs::metadata(&src) {
@@ -204,14 +227,18 @@ pub fn describe_native_payload(dir: &Path) -> ClusterResult<NativePayload> {
         files.push((name.to_string(), src));
     }
     let key = key.join("\n");
-    if let Some((k, d)) = DIGESTS.lock().get(dir) {
+    if let Some((k, d, lock)) = DIGESTS.lock().get(dir) {
         if *k == key {
             return Ok(NativePayload {
                 files,
                 digest: d.clone(),
+                egress_lock: *lock,
             });
         }
     }
+    let needle = EGRESS_LOCK_CAPABILITY.as_bytes();
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut egress_lock = false;
     let mut hash = sha2::Sha256::new();
     hash.update(b"dataplane\0crag\0");
     for (name, src) in &files {
@@ -219,19 +246,31 @@ pub fn describe_native_payload(dir: &Path) -> ClusterResult<NativePayload> {
         hash.update(b"\0");
         let mut f = std::fs::File::open(src).map_err(|_| missing(name, src))?;
         let mut buf = vec![0u8; 1 << 20];
+        let scan = name == "crag-v2-core";
+        // The previous chunk's last bytes, so a marker split across two reads is still found.
+        let mut window = Vec::new();
         loop {
             let n = f.read(&mut buf).map_err(|_| missing(name, src))?;
             if n == 0 {
                 break;
             }
             hash.update(&buf[..n]);
+            if scan && !egress_lock {
+                window.extend_from_slice(&buf[..n]);
+                egress_lock = finder.find(&window).is_some();
+                window.drain(..window.len().saturating_sub(needle.len() - 1));
+            }
         }
     }
     let digest = hex::encode(hash.finalize())[..16].to_string();
     DIGESTS
         .lock()
-        .insert(dir.to_path_buf(), (key, digest.clone()));
-    Ok(NativePayload { files, digest })
+        .insert(dir.to_path_buf(), (key, digest.clone(), egress_lock));
+    Ok(NativePayload {
+        files,
+        digest,
+        egress_lock,
+    })
 }
 
 /// [`describe_native_payload`] off the async runtime: the first call hashes the whole build.
@@ -385,11 +424,24 @@ pub fn darwin_paths_of(vm: &JsValue) -> Option<DarwinCragPaths> {
     if id.is_empty() || digest.is_empty() || root.is_empty() {
         return None;
     }
-    Some(DarwinCragPaths::new(root, &id, &digest))
+    let mut paths = DarwinCragPaths::new(root, &id, &digest);
+    paths.proxy_port = rt
+        .get("proxy_port")
+        .and_then(|v| match v {
+            JsValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .filter(|n| n.fract() == 0.0 && (1.0..=65535.0).contains(n))
+        .map(|n| n as u16);
+    Some(paths)
 }
 
 pub fn kernel_label(vm_id: &str) -> String {
     format!("{LABEL_PREFIX}.{vm_id}.kernel")
+}
+
+pub fn proxy_label(vm_id: &str) -> String {
+    format!("{LABEL_PREFIX}.{vm_id}.proxy")
 }
 
 fn xml(s: &str) -> String {
@@ -491,6 +543,184 @@ pub fn kernel_plist(vm: &JsValue, p: &NativePaths, payload: &NativePayload) -> V
         "StandardOutPath": log,
         "StandardErrorPath": log,
     })
+}
+
+/// The forwarder job of a slot bound to a SOCKS5 / HTTP exit: `kin-proxy --config
+/// <run>/kin-proxy.json`, restarted by launchd at most every 2 s (the kernel's Claude traffic has
+/// no other way out while it is down).
+pub fn proxy_plist(vm: &JsValue, p: &NativePaths) -> Value {
+    let id = js_s(vm, "id");
+    let log = format!("{}/proxy.log", p.logs);
+    json!({
+        "Label": proxy_label(&id),
+        "ProgramArguments": [
+            format!("{}/{KIN_PROXY}", p.slot.payload),
+            "--config",
+            format!("{}/{PROXY_CONFIG_FILE}", p.slot.run),
+        ],
+        "EnvironmentVariables": {
+            "HOME": p.slot.home,
+            "TMPDIR": format!("{}/", p.tmp),
+            "KIN_VM_ID": id,
+        },
+        "WorkingDirectory": p.slot.run,
+        "Umask": 0o077,
+        "ProcessType": "Standard",
+        "RunAtLoad": true,
+        "KeepAlive": true,
+        "ThrottleInterval": 2,
+        "ExitTimeOut": EXIT_TIMEOUT_SECS,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    })
+}
+
+/// `run/kin-proxy.json`: one exit, explicit HTTP CONNECT on the slot's loopback port and no
+/// transparent or DNS listener (CRAG reaches the exit only through `proxy_url`).
+pub fn proxy_config(proxy_id: &str, upstream: &str, port: u16) -> String {
+    let cfg = json!({
+        "proxy_id": proxy_id,
+        "proxy_url": upstream,
+        "listen_http": format!("127.0.0.1:{port}"),
+    });
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&cfg).unwrap_or_default()
+    )
+}
+
+/// The exit a slot's forwarder dials: `Ok(None)` = the node's own network, `Ok(Some((proxy_id,
+/// url)))` = a SOCKS5 / HTTP exit this payload can lock Claude to.
+pub fn native_upstream(
+    vm: &JsValue,
+    payload: &NativePayload,
+    ipv6_enabled: bool,
+) -> Result<Option<(String, String)>, (&'static str, String)> {
+    let proxy = vm.get("proxy");
+    if vm2_slot::naming::is_local_egress_proxy(proxy) {
+        return Ok(None);
+    }
+    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(proxy, ipv6_enabled) {
+        return Err((b, b.to_string()));
+    }
+    let id = proxy
+        .and_then(|p| p.get("id"))
+        .filter(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .unwrap_or_default();
+    let url = vm2_slot::socks::bound_proxy_url(proxy, ipv6_enabled).unwrap_or_default();
+    if id.is_empty() || url.is_empty() {
+        return Err((
+            "proxy_required",
+            "槽位没有绑定可用出口（本机网络或 SOCKS5 / HTTP 代理），拒绝不经代理出网".into(),
+        ));
+    }
+    if !payload.has(KIN_PROXY) {
+        return Err((
+            "native_proxy_unsupported",
+            format!("darwin 产物缺少 {KIN_PROXY}，macOS 槽位只能用节点本机网络出口"),
+        ));
+    }
+    if !payload.egress_lock {
+        return Err((
+            "native_proxy_unsupported",
+            format!(
+                "darwin 产物里的 crag-v2-core 不支持出口锁（{EGRESS_LOCK_CAPABILITY}），不能保证 Claude 全部走代理，请换用新版内核"
+            ),
+        ));
+    }
+    Ok(Some((id, url)))
+}
+
+/// Pick the slot's forwarder port under a node-wide lock: the slot keeps the port it has unless
+/// another slot's `kin-proxy.port` names it too; a new one is the first port in
+/// [PROXY_PORT_FIRST, PROXY_PORT_LAST] no slot names and nothing listens on.
+pub fn allocate_proxy_port_script(root: &str, p: &NativePaths) -> String {
+    format!(
+        r#"set -u
+vms={vms}
+f={f}
+lock={lock}
+mkdir -p {native}
+i=0
+while ! mkdir "$lock" 2>/dev/null; do
+  i=$((i+1))
+  # A holder killed mid-allocation leaves the lock behind; an allocation takes well under 10 s.
+  if [ $i -ge 100 ]; then rm -rf "$lock"; i=0; fi
+  sleep 0.1
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+taken=$(find "$vms" -mindepth 3 -maxdepth 3 -name {name} ! -path "$f" -exec cat {{}} + 2>/dev/null)
+used() {{ printf '%s
+' "$taken" | grep -qx "$1"; }}
+cur=$(tr -d ' 
+' < "$f" 2>/dev/null)
+case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+if [ "$cur" -ge {first} ] && [ "$cur" -le {last} ] && ! used "$cur"; then echo "$cur"; exit 0; fi
+p={first}
+while [ $p -le {last} ]; do
+  if ! used $p && ! /usr/bin/nc -z -G 1 127.0.0.1 $p >/dev/null 2>&1; then
+    umask 077
+    printf '%s
+' $p > "$f"
+    echo $p
+    exit 0
+  fi
+  p=$((p+1))
+done
+exit 1"#,
+        vms = shell_quote(&format!("{root}/vms")),
+        f = shell_quote(&format!("{}/{PROXY_PORT_FILE}", p.slot.run)),
+        lock = shell_quote(&format!("{root}/native/.proxy-port.lock")),
+        native = shell_quote(&format!("{root}/native")),
+        name = PROXY_PORT_FILE,
+        first = PROXY_PORT_FIRST,
+        last = PROXY_PORT_LAST,
+    )
+}
+
+async fn allocate_proxy_port(
+    s: &dyn SshSession,
+    root: &str,
+    p: &NativePaths,
+) -> ClusterResult<u16> {
+    let out = run_remote(
+        s,
+        &allocate_proxy_port_script(root, p),
+        Some(Duration::from_secs(60)),
+        Some("native_proxy_port_failed"),
+    )
+    .await?;
+    out.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (PROXY_PORT_FIRST..=PROXY_PORT_LAST).contains(n))
+        .ok_or_else(|| {
+            ClusterError::new(
+                502,
+                "native_proxy_port_failed",
+                format!("节点上没有可用的代理端口（{PROXY_PORT_FIRST}-{PROXY_PORT_LAST}）"),
+            )
+        })
+}
+
+/// Wait until the slot's forwarder job is the only listener on its port, so the kernel never
+/// starts against a port some other process answers.
+pub fn proxy_listening_script(domain: &str, label: &str, port: u16) -> String {
+    format!(
+        r#"t={t}
+i=0
+while :; do
+  pid=$(launchctl print "$t" 2>/dev/null | awk -F' = ' '/^	pid = /{{print $2; exit}}')
+  l=$(/usr/sbin/lsof -nP -iTCP:{port} -sTCP:LISTEN -t 2>/dev/null | sort -u | tr '
+' ' ')
+  if [ -n "$pid" ] && [ "$l" = "$pid " ]; then exit 0; fi
+  i=$((i+1))
+  if [ $i -ge 50 ]; then echo "port {port}: listeners [$l], kin-proxy pid [$pid]" >&2; exit 1; fi
+  sleep 0.2
+done"#,
+        t = shell_quote(&format!("{domain}/{label}")),
+    )
 }
 
 /// `launchctl print <domain>/<label>` as read here.
@@ -662,8 +892,8 @@ async fn apply_service(
     Ok("unchanged")
 }
 
-/// Write the plist when its bytes differ; `Ok(true)` = changed.
-async fn publish_plist(
+/// Write a private (0600) file when its bytes differ; `Ok(true)` = changed.
+async fn publish_if_changed(
     s: &dyn SshSession,
     rng: &dyn NameRng,
     path: &str,
@@ -696,10 +926,14 @@ pub fn prepare_slot_tree_script(p: &NativePaths) -> String {
     .map(|d| shell_quote(d))
     .collect::<Vec<_>>()
     .join(" ");
-    let f = shell_quote(&format!("{}/kernel.log", p.logs));
-    format!(
-        "umask 077 && mkdir -p {dirs} && chmod 700 {dirs}\nif [ -f {f} ] && [ $(wc -c < {f}) -gt {LOG_ROTATE_BYTES} ]; then tail -c {LOG_KEEP_BYTES} {f} > {f}.tmp && cat {f}.tmp > {f}; rm -f {f}.tmp; fi"
-    )
+    let mut script = format!("umask 077 && mkdir -p {dirs} && chmod 700 {dirs}");
+    for log in ["kernel.log", "proxy.log"] {
+        let f = shell_quote(&format!("{}/{log}", p.logs));
+        script.push_str(&format!(
+            "\nif [ -f {f} ] && [ $(wc -c < {f}) -gt {LOG_ROTATE_BYTES} ]; then tail -c {LOG_KEEP_BYTES} {f} > {f}.tmp && cat {f}.tmp > {f}; rm -f {f}.tmp; fi"
+        ));
+    }
+    script
 }
 
 pub fn assert_socket_paths(p: &NativePaths) -> ClusterResult<()> {
@@ -808,12 +1042,6 @@ pub fn native_unsupported(vm: &JsValue, routing: &JsValue) -> Option<(&'static s
             "macOS 原生节点只运行 CRAG 槽位",
         ));
     }
-    if !vm2_slot::naming::is_local_egress_proxy(vm.get("proxy")) {
-        return Some((
-            "native_proxy_unsupported",
-            "macOS 原生节点目前只支持本机网络出口，请解除 SOCKS5 代理绑定",
-        ));
-    }
     None
 }
 
@@ -825,6 +1053,14 @@ fn from_err(e: &ClusterError) -> BootResult {
     BootResult::from_err(e)
 }
 
+struct ProxyJob {
+    label: String,
+    plist_path: String,
+    plist_changed: bool,
+    config_changed: bool,
+    port: u16,
+}
+
 struct Configured {
     p: NativePaths,
     digest: String,
@@ -833,6 +1069,7 @@ struct Configured {
     label: String,
     plist_path: String,
     changed: bool,
+    proxy: Option<ProxyJob>,
 }
 
 /// `pushSlotFiles` for a macOS slot: no wrap / CRAG / KVM payload pushes (the launchd service
@@ -947,10 +1184,12 @@ async fn configure(
     let payload = load_native_payload(mgr.darwin_payload_dir())
         .await
         .map_err(e)?;
+    let upstream =
+        native_upstream(vm, &payload, env.ipv6_enabled()).map_err(|(code, msg)| fail(code, msg))?;
     ensure_native_payload(s, bs.rng, &host.root, &payload)
         .await
         .map_err(e)?;
-    let p = NativePaths::new(&host.root, &id, &payload.digest);
+    let mut p = NativePaths::new(&host.root, &id, &payload.digest);
     assert_socket_paths(&p).map_err(e)?;
     let domain = launchd_domain(s).await.map_err(e)?;
     run_remote(
@@ -965,6 +1204,24 @@ async fn configure(
         .ensure(s, &p.slot.dir, &id, None)
         .await
         .map_err(e)?;
+    if upstream.is_some() {
+        p.slot.proxy_port = Some(allocate_proxy_port(s, &host.root, &p).await.map_err(e)?);
+    } else {
+        let run = |f: &str| shell_quote(&format!("{}/{f}", p.slot.run));
+        let plist = shell_quote(&format!("{}/{}.plist", p.launchd, proxy_label(&id)));
+        run_remote(
+            s,
+            &format!(
+                "rm -f {} {} {plist}",
+                run(PROXY_PORT_FILE),
+                run(PROXY_CONFIG_FILE)
+            ),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .await
+        .map_err(e)?;
+    }
     let relay_paths = relays.ensure(&bs.ns.node_id, &id).await.map_err(e)?;
     env.write_native_worker_files(vm, &p.slot)
         .map_err(|m| fail("native_slot_failed", m))?;
@@ -984,9 +1241,32 @@ async fn configure(
     let label = kernel_label(&id);
     let plist_path = format!("{}/{label}.plist", p.launchd);
     let body = render_plist(&kernel_plist(vm, &p, &payload));
-    let changed = publish_plist(s, bs.rng, &plist_path, &body)
+    let changed = publish_if_changed(s, bs.rng, &plist_path, &body)
         .await
         .map_err(e)?;
+    let proxy = match (&upstream, p.slot.proxy_port) {
+        (Some((proxy_id, url)), Some(port)) => {
+            let label = proxy_label(&id);
+            let plist_path = format!("{}/{label}.plist", p.launchd);
+            let body = render_plist(&proxy_plist(vm, &p));
+            let plist_changed = publish_if_changed(s, bs.rng, &plist_path, &body)
+                .await
+                .map_err(e)?;
+            let config = proxy_config(proxy_id, url, port);
+            let config_path = format!("{}/{PROXY_CONFIG_FILE}", p.slot.run);
+            let config_changed = publish_if_changed(s, bs.rng, &config_path, &config)
+                .await
+                .map_err(e)?;
+            Some(ProxyJob {
+                label,
+                plist_path,
+                plist_changed,
+                config_changed,
+                port,
+            })
+        }
+        _ => None,
+    };
     Ok(Configured {
         p,
         digest: payload.digest,
@@ -995,6 +1275,7 @@ async fn configure(
         label,
         plist_path,
         changed,
+        proxy,
     })
 }
 
@@ -1031,11 +1312,16 @@ fn apply_native_runtime(
         "kernel_socket": c.relays.0,
         "worker_run_dir": local_run.to_string_lossy(),
         "worker_token_file": local_run.join("internal.token").to_string_lossy(),
-        "egress": "local",
+        "egress": if c.proxy.is_some() { "proxy" } else { "local" },
         "egress_container": null,
+        "proxy_port": c.proxy.as_ref().map(|x| x.port),
         "remote_dir": c.p.slot.dir,
         "payload_digest": c.digest,
-        "launchd": { "domain": c.domain, "kernel": c.label },
+        "launchd": {
+            "domain": c.domain,
+            "kernel": c.label,
+            "proxy": c.proxy.as_ref().map(|x| x.label.clone()),
+        },
         "stopped": false,
     });
     if let (Some(o), Some(f)) = (rt.as_object_mut(), fields.as_object()) {
@@ -1067,6 +1353,28 @@ pub async fn start_native_slot(
     };
     let s = &*bs.ns.conn.session;
     let run = async {
+        // The forwarder first: a kernel bound to an exit must never come up without it.
+        match &c.proxy {
+            Some(px) => {
+                apply_service(
+                    s,
+                    &c.domain,
+                    &px.label,
+                    &px.plist_path,
+                    px.plist_changed,
+                    px.config_changed || recreate || reload,
+                )
+                .await?;
+                run_remote(
+                    s,
+                    &proxy_listening_script(&c.domain, &px.label, px.port),
+                    Some(LAUNCHCTL_TIMEOUT),
+                    Some("native_proxy_unready"),
+                )
+                .await?;
+            }
+            None => bootout(s, &c.domain, &proxy_label(&js_s(vm, "id"))).await?,
+        }
         let before = service_status(s, &c.domain, &c.label).await?;
         let applied = apply_service(
             s,
@@ -1083,12 +1391,23 @@ pub async fn start_native_slot(
     let (before, applied, kernel) = match run.await {
         Ok(x) => x,
         Err(err) => {
-            if c.changed {
-                // launchd may still hold the previous plist; without the file the next start
-                // sees a change again and reloads the job instead of trusting it.
+            // launchd may still hold the previous plist; without the file the next start
+            // sees a change again and reloads the job instead of trusting it.
+            let stale: Vec<String> = [
+                c.changed.then_some(&c.plist_path),
+                c.proxy
+                    .as_ref()
+                    .filter(|px| px.plist_changed)
+                    .map(|px| &px.plist_path),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|path| shell_quote(path))
+            .collect();
+            if !stale.is_empty() {
                 let _ = run_remote(
                     s,
-                    &format!("rm -f {}", shell_quote(&c.plist_path)),
+                    &format!("rm -f {}", stale.join(" ")),
                     Some(Duration::from_secs(10)),
                     None,
                 )
@@ -1148,6 +1467,32 @@ pub async fn native_status(
     service_status(s, &domain, &kernel_label(vm_id)).await
 }
 
+/// Bring a loaded native kernel job up for the kernel supervisor: launchd owns the process, so
+/// a start only kicks the job (`restart` bounces a running one). The job is loaded by the boot.
+pub async fn kick_native_kernel(
+    mgr: &Arc<ClusterManager>,
+    node: &str,
+    vm_id: &str,
+    restart: bool,
+) -> ClusterResult<()> {
+    let ns = native_session(mgr, node).await?;
+    let s = &*ns.conn.session;
+    let domain = launchd_domain(s).await?;
+    let label = kernel_label(vm_id);
+    let status = service_status(s, &domain, &label).await?;
+    if status.state == "missing" {
+        return Err(ClusterError::new(
+            409,
+            "native_slot_not_loaded",
+            format!("槽位 {vm_id} 的 launchd 任务未加载，请先启动槽位"),
+        ));
+    }
+    if restart || status.state != "running" {
+        kickstart(s, &domain, &label).await?;
+    }
+    Ok(())
+}
+
 /// `stopNativeSlot(vm)` → `{ ok, action: absent | stopped }`.
 pub async fn stop_native_slot(mgr: &Arc<ClusterManager>, node: &str, vm: &JsValue) -> Value {
     let r: ClusterResult<Value> = async {
@@ -1157,6 +1502,7 @@ pub async fn stop_native_slot(mgr: &Arc<ClusterManager>, node: &str, vm: &JsValu
         let label = kernel_label(&vm_id(vm));
         let was = service_status(s, &domain, &label).await?;
         bootout(s, &domain, &label).await?;
+        bootout(s, &domain, &proxy_label(&vm_id(vm))).await?;
         Ok(json!({"ok": true, "action": if was.state == "missing" { "absent" } else { "stopped" }}))
     }
     .await;
@@ -1174,6 +1520,7 @@ pub async fn destroy_native_slot(mgr: &Arc<ClusterManager>, node: &str, vm: &JsV
         let label = kernel_label(&id);
         let was = service_status(s, &domain, &label).await?;
         bootout(s, &domain, &label).await?;
+        bootout(s, &domain, &proxy_label(&id)).await?;
         crate::remote_slot::remove_remote_slot_dir(&ns, &id).await?;
         mgr.drop_slot_relays(&id);
         Ok(json!({"ok": true, "action": if was.state == "missing" { "absent" } else { "removed" }, "teardownConfirmed": true}))
@@ -1295,6 +1642,7 @@ mod tests {
                 .map(|n| (n.to_string(), PathBuf::from(n)))
                 .collect(),
             digest: "0123456789abcdef".into(),
+            egress_lock: false,
         };
         let full = payload(&["crag-v2-core", "claude", SHM_ADDON, PROTOCOL_SPEC]);
         let body = render_plist(&kernel_plist(&vm, &p, &full));
@@ -1318,6 +1666,104 @@ mod tests {
         ));
         assert!(!without.contains("CRAG_SHM_ADDON_PATH"));
         assert!(!without.contains("CRAG_PROTOCOL_SPEC_PATH"));
+    }
+
+    #[test]
+    fn proxy_job_forwards_the_slot_port_to_its_exit() {
+        let vm = to_js(&json!({"id": "vm-1"}));
+        let p = NativePaths::new("/Users/n/.vm2api", "vm-1", "0123456789abcdef");
+        let body = render_plist(&proxy_plist(&vm, &p));
+        assert!(body.contains("<string>com.vm2api.slot.vm-1.proxy</string>"));
+        assert!(body.contains("<string>/Users/n/.vm2api/native/0123456789abcdef/kin-proxy</string>\n    <string>--config</string>\n    <string>/Users/n/.vm2api/vms/vm-1/run/kin-proxy.json</string>"));
+        assert!(body.contains("<key>StandardErrorPath</key>\n  <string>/Users/n/.vm2api/vms/vm-1/logs/proxy.log</string>"));
+        let cfg: Value = serde_json::from_str(&proxy_config(
+            "px-1",
+            "socks5h://u:p@203.0.113.9:1080",
+            38001,
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg,
+            json!({"proxy_id": "px-1", "proxy_url": "socks5h://u:p@203.0.113.9:1080", "listen_http": "127.0.0.1:38001"})
+        );
+        assert!(prepare_slot_tree_script(&p).contains("/logs/proxy.log'"));
+    }
+
+    #[test]
+    fn upstream_needs_a_bound_exit_kin_proxy_and_the_egress_lock() {
+        let payload = |names: &[&str], egress_lock: bool| NativePayload {
+            files: names
+                .iter()
+                .map(|n| (n.to_string(), PathBuf::from(n)))
+                .collect(),
+            digest: "d".into(),
+            egress_lock,
+        };
+        let full = payload(&["crag-v2-core", "claude", KIN_PROXY], true);
+        let vm = |proxy: Value| to_js(&json!({"id": "vm-1", "proxy": proxy}));
+        let local = vm(json!({"id": "px-local-mac", "scheme": "local", "host": "local"}));
+        assert_eq!(native_upstream(&local, &full, false), Ok(None));
+        let socks = vm(json!({"id": "px-1", "url": "socks5://u:p@203.0.113.9:1080"}));
+        assert_eq!(
+            native_upstream(&socks, &full, false),
+            Ok(Some((
+                "px-1".into(),
+                "socks5h://u:p@203.0.113.9:1080".into()
+            )))
+        );
+        let code = |vm: &JsValue, p: &NativePayload| native_upstream(vm, p, false).unwrap_err().0;
+        assert_eq!(code(&vm(Value::Null), &full), "proxy_required");
+        assert_eq!(code(&vm(json!({"id": "px-1"})), &full), "proxy_required");
+        assert_eq!(
+            code(&socks, &payload(&["crag-v2-core", "claude"], true)),
+            "native_proxy_unsupported"
+        );
+        assert_eq!(
+            code(
+                &socks,
+                &payload(&["crag-v2-core", "claude", KIN_PROXY], false)
+            ),
+            "native_proxy_unsupported"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn proxy_ports_are_unique_per_node_and_sticky_per_slot() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base.join(format!("vm2-native-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_s = root.to_string_lossy().to_string();
+        let alloc = |id: &str| {
+            let p = NativePaths::new(&root_s, id, "d");
+            std::fs::create_dir_all(&p.slot.run).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(allocate_proxy_port_script(&root_s, &p))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u16>()
+                .unwrap()
+        };
+        // Something already listens on the first free port: it is skipped.
+        let busy = std::net::TcpListener::bind(("127.0.0.1", PROXY_PORT_FIRST)).ok();
+        let a = alloc("vm-a");
+        let b = alloc("vm-b");
+        assert_ne!(a, b);
+        assert!((PROXY_PORT_FIRST..=PROXY_PORT_LAST).contains(&a));
+        if busy.is_some() {
+            assert_ne!(a, PROXY_PORT_FIRST);
+        }
+        assert_eq!(alloc("vm-a"), a);
+        // A copied slot tree that names another slot's port gets a new one.
+        std::fs::write(root.join("vms/vm-b/run/kin-proxy.port"), format!("{a}\n")).unwrap();
+        let b2 = alloc("vm-b");
+        assert!(b2 != a);
+        assert!(!root.join("native/.proxy-port.lock").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1355,9 +1801,16 @@ mod tests {
             "native_payload_invalid"
         );
         std::fs::write(dir.join("claude"), macho(b"claude")).unwrap();
+        std::fs::write(dir.join(KIN_PROXY), b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            describe_native_payload(&dir).unwrap_err().code,
+            "native_payload_invalid"
+        );
+        std::fs::remove_file(dir.join(KIN_PROXY)).unwrap();
         let a = describe_native_payload(&dir).unwrap();
         assert_eq!(a.digest.len(), 16);
         assert!(!a.has(SHM_ADDON));
+        assert!(!a.egress_lock);
         let mut h = sha2::Sha256::new();
         h.update(b"dataplane\0crag\0crag-v2-core\0");
         h.update(macho(b"core"));
@@ -1381,6 +1834,18 @@ mod tests {
         let c = describe_native_payload(&dir).unwrap();
         assert_eq!(c.files.last().map(|(n, _)| n.as_str()), Some(PROTOCOL_SPEC));
         assert_ne!(b.digest, c.digest);
+        std::fs::write(dir.join(KIN_PROXY), macho(b"proxy")).unwrap();
+        let d = describe_native_payload(&dir).unwrap();
+        assert!(d.has(KIN_PROXY));
+        assert_eq!(d.files.last().map(|(n, _)| n.as_str()), Some(PROTOCOL_SPEC));
+        assert_ne!(c.digest, d.digest);
+        // The capability marker straddling the 1 MiB read boundary is still found.
+        let mut core = macho(&[]);
+        core.resize((1 << 20) - 7, 0);
+        core.extend_from_slice(EGRESS_LOCK_CAPABILITY.as_bytes());
+        core.extend_from_slice(b"\0tail");
+        std::fs::write(dir.join("crag-v2-core"), &core).unwrap();
+        assert!(describe_native_payload(&dir).unwrap().egress_lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1394,6 +1859,10 @@ mod tests {
             p,
             DarwinCragPaths::new("/Users/n/.vm2api", "vm-1", "0123456789abcdef")
         );
+        let proxied = to_js(
+            &json!({"id": "vm-1", "runtime": {"host": "native", "remote_dir": "/Users/n/.vm2api/vms/vm-1", "payload_digest": "0123456789abcdef", "proxy_port": 38002}}),
+        );
+        assert_eq!(darwin_paths_of(&proxied).unwrap().proxy_port, Some(38002));
         let docker =
             to_js(&json!({"id": "vm-1", "runtime": {"host": "node", "remote_dir": "/r/vms/vm-1"}}));
         assert!(darwin_paths_of(&docker).is_none());
@@ -1415,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn only_crag_slots_with_a_local_exit() {
+    fn only_crag_slots() {
         let routing = to_js(&json!({}));
         let local = json!({"id": "px-local"});
         let ok = to_js(&json!({"id": "vm-1", "dataplane": "crag", "proxy": local}));
@@ -1432,10 +1901,8 @@ mod tests {
             native_unsupported(&kvm, &routing).unwrap().0,
             "native_kvm_unsupported"
         );
+        // The exit is checked against the payload at start (`native_upstream`).
         let socks = to_js(&json!({"id": "vm-1", "dataplane": "crag", "proxy": {"id": "px-1"}}));
-        assert_eq!(
-            native_unsupported(&socks, &routing).unwrap().0,
-            "native_proxy_unsupported"
-        );
+        assert_eq!(native_unsupported(&socks, &routing), None);
     }
 }

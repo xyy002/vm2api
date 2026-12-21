@@ -849,6 +849,8 @@ pub struct DarwinCragPaths {
     pub claude: String,
     pub run: String,
     pub payload: String,
+    /// Loopback port of the slot's `kin-proxy` when it is bound to a SOCKS5 / HTTP exit.
+    pub proxy_port: Option<u16>,
 }
 
 impl DarwinCragPaths {
@@ -860,6 +862,7 @@ impl DarwinCragPaths {
             run: format!("{dir}/run"),
             payload: format!("{}/native/{payload_digest}", root.trim_end_matches('/')),
             dir,
+            proxy_port: None,
         }
     }
     pub fn license_dir(&self) -> String {
@@ -872,8 +875,11 @@ impl DarwinCragPaths {
 
 /// kernel.json fields that replace the container defaults for a CRAG slot on a macOS node:
 /// node paths, the payload's own `claude`, one session over `native_shm`, a darwin machine
-/// profile, no telemetry and no proxy (the node's own network is the exit).
-pub fn apply_darwin_crag_overlay(config: &mut JsObject, p: &DarwinCragPaths) {
+/// profile and no telemetry. A slot on the node's own network has no proxy; a slot bound to a
+/// SOCKS5 / HTTP exit (`proxied`) names its loopback `kin-proxy` with `proxy_required`, which
+/// makes CRAG lock every Claude process to that port. Without a port the kernel refuses to
+/// start rather than run unproxied.
+pub fn apply_darwin_crag_overlay(config: &mut JsObject, p: &DarwinCragPaths, proxied: bool) {
     for key in [
         "telemetry",
         "memory_high_mib",
@@ -905,7 +911,20 @@ pub fn apply_darwin_crag_overlay(config: &mut JsObject, p: &DarwinCragPaths) {
     mp.set("stainless_os", "MacOS");
     mp.set("stainless_arch", "arm64");
     config.set("machine_profile", mp);
-    config.set("proxy_url", "");
+    match (proxied, p.proxy_port) {
+        (false, _) => {
+            config.set("proxy_url", "");
+            config.set("proxy_required", false);
+        }
+        (true, port) => {
+            config.set(
+                "proxy_url",
+                port.map(|port| format!("http://127.0.0.1:{port}"))
+                    .unwrap_or_default(),
+            );
+            config.set("proxy_required", true);
+        }
+    }
     config.set("runtime_variant", "crag-v2");
     config.set("crag_kernel_version", "v2");
     config.set("cli_version", "");
@@ -1587,7 +1606,8 @@ pub fn plan_kernel_config(
     };
     let mut config = build_kernel_config(&input);
     if let (true, Some(paths)) = (crag_v2, &ctx.host.darwin) {
-        apply_darwin_crag_overlay(&mut config, paths);
+        let proxied = !crate::naming::is_local_egress_proxy(vm.get("proxy"));
+        apply_darwin_crag_overlay(&mut config, paths, proxied);
     }
     KernelPlan {
         input,
@@ -2185,6 +2205,46 @@ mod tests {
         for gone in ["telemetry", "memory_high_mib", "listen_vsock_port"] {
             assert!(c.get(gone).is_none(), "{gone} must not be set");
         }
+
+        let egress = |proxy: &str, port: Option<u16>| {
+            let mut ctx = ctx.clone();
+            ctx.host.darwin.as_mut().unwrap().proxy_port = port;
+            let vm = jsjson::parse(&format!(
+                r#"{{"id":"vm-1","node_id":"mac","dataplane":"crag","crag_kernel_version":"v2"{proxy}}}"#
+            ))
+            .unwrap();
+            let c = plan_kernel_config(
+                &ctx,
+                &vm,
+                &vm,
+                &JsObject::new(),
+                "tok",
+                &KernelOpts::default(),
+            )
+            .config;
+            (
+                c.get("proxy_url")
+                    .map(JsValue::to_js_string)
+                    .unwrap_or_default(),
+                c.get("proxy_required").cloned(),
+            )
+        };
+        let local = r#","proxy":{"id":"px-local-mac","scheme":"local","host":"local"}"#;
+        let socks = r#","proxy":{"id":"px-1","url":"socks5://u:p@203.0.113.9:1080"}"#;
+        assert_eq!(
+            egress(local, Some(20001)),
+            (String::new(), Some(JsValue::Bool(false)))
+        );
+        assert_eq!(
+            egress(socks, Some(20001)),
+            ("http://127.0.0.1:20001".into(), Some(JsValue::Bool(true)))
+        );
+        // Bound to a real exit but no forwarder port: the kernel must refuse to start.
+        assert_eq!(
+            egress(socks, None),
+            (String::new(), Some(JsValue::Bool(true)))
+        );
+        assert_eq!(egress("", None), (String::new(), Some(JsValue::Bool(true))));
     }
 
     #[test]

@@ -589,6 +589,9 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             .await
             .map_err(|e| e.message)
     }
+    fn native_license_disabled(&self, vm: &Value) -> bool {
+        self.license.native_unlicensed(vm)
+    }
 }
 
 // ------------------------------------------------------------------------- kernel operations

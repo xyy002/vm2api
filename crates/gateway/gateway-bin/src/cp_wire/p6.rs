@@ -423,13 +423,19 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             return Err("vm_not_found".to_owned());
         };
         let vm_val = JsValue::Object(vm.clone());
-        let is_node_slot = vm
+        let node_id = vm
             .get("node_id")
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string)
             .map(|s| s.trim().to_owned())
-            .is_some_and(|s| !s.is_empty());
-        if is_node_slot {
+            .filter(|s| !s.is_empty());
+        // A macOS node slot's exit is its own launchd `kin-proxy`, rewritten by the reload below;
+        // a Linux node slot's egress container cannot be swapped in place.
+        let mac_native = match &node_id {
+            Some(nid) => self.slots.cluster.node_platform(nid).await == "darwin",
+            None => false,
+        };
+        if node_id.is_some() && !mac_native {
             return Err("remote_egress_unsupported".to_owned());
         }
         let uses_host_codex = vm2_slot::kind::uses_host_codex_runtime(&vm_val, &self.host.env);
@@ -462,7 +468,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     (id, row, cfg)
                 };
 
-                if !uses_host_codex {
+                if !uses_host_codex && !mac_native {
                     let proxy_js = bound_row.clone().map(JsValue::Object).unwrap_or_else(|| {
                         JsValue::Object(JsObject::new().with("id", bound_id.as_str()))
                     });
@@ -525,7 +531,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                 }
 
                 // Reload already-running local slot on its current serial queue (avoid `execute` deadlock).
-                if was_running && self.proxies.egress.live() {
+                if was_running && (mac_native || self.proxies.egress.live()) {
                     self.patch_schedule(vm_id, |vm, now| {
                         vm2_slot::schedule_state::apply_hold(
                             vm,
@@ -544,7 +550,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                         .run(vm_id, vm2_slot::lifecycle::SlotCmd::Reload)
                         .await
                         .is_ok();
-                    if uses_host_codex {
+                    if uses_host_codex || mac_native {
                         if reload_ok {
                             self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
                                 .await;

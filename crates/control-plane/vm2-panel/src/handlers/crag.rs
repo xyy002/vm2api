@@ -423,10 +423,11 @@ async fn slot_license_inner(
     }
     let native = deps.slots.is_native_node(&vm);
     let device_unsupported = (truthy(vm.get("node_id")) || is_kvm(&vm)) && !native;
+    let disabled = native && licenses.native_license_disabled(&vm);
     if meta.method == "GET" {
         // The machine code of a macOS slot is derived from its node's IOPlatformUUID, so it can
         // only be shown once the node has answered at least once.
-        let node_error = if native {
+        let node_error = if native && !disabled {
             licenses.refresh_native_platform(&vm).await.err()
         } else {
             None
@@ -457,6 +458,15 @@ async fn slot_license_inner(
         .map(|s| crate::jscompat_local::js_trim(s).to_owned())
         .unwrap_or_default();
     let online = registration_code.starts_with("CRAGR1.");
+    if disabled {
+        return json(
+            StatusCode::CONFLICT,
+            &fail_body(
+                "crag_license_disabled",
+                "macOS 槽已关闭 CRAG 授权（KIN_DARWIN_CRAG_LICENSE=off），不需要注册码",
+            ),
+        );
+    }
     if native && (online || registration_code.starts_with("CRAGU1.")) {
         return json(
             StatusCode::BAD_REQUEST,

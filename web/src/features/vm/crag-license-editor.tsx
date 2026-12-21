@@ -47,6 +47,8 @@ const licenseMessages: Record<string, string> = {
     '未确认联网激活。请在同一槽使用原码重试；若提示已使用，请联系签发方核对兑换记录。',
   license_redeem_origin: '请在当前面板页提交兑换，不要从其他站点发起。',
   issuer_mismatch: '授权服务不认可目标内核的发行方，本次未兑换。',
+  crag_license_disabled:
+    '此 macOS 槽已关闭 CRAG 授权（KIN_DARWIN_CRAG_LICENSE=off），不需要注册码。',
   crag_v2_unsupported_placement:
     '此槽不支持该授权方式。设备兑换码需要本机 Linux Docker 槽。',
 }
@@ -58,6 +60,7 @@ const statusLabels: Record<CragLicenseStatus['status'], string> = {
   not_yet_valid: '尚未生效',
   invalid: '授权无效',
   unconfigured: '授权服务未配置',
+  disabled: '未启用授权',
 }
 
 const statusCodes: Record<CragLicenseStatus['status'], string> = {
@@ -67,6 +70,7 @@ const statusCodes: Record<CragLicenseStatus['status'], string> = {
   not_yet_valid: 'license_not_yet_valid',
   invalid: 'license_invalid',
   unconfigured: 'license_unconfigured',
+  disabled: '',
 }
 
 export function cragLicenseErrorMessage(error: unknown) {
@@ -111,11 +115,13 @@ export function CragLicenseSummary({
         <div>
           <dt className='text-xs text-muted-foreground'>授权方式</dt>
           <dd className='mt-1'>
-            {license.scope === 'host'
-              ? `宿主订阅 · 绑定编号 ${license.seat ?? '—'}`
-              : license.kind === 'offline'
-                ? '设备授权 · 离线通用码'
-                : '设备授权 · 在线兑换'}
+            {license.kind === 'disabled'
+              ? 'macOS 槽 · 不需要授权码'
+              : license.scope === 'host'
+                ? `宿主订阅 · 绑定编号 ${license.seat ?? '—'}`
+                : license.kind === 'offline'
+                  ? '设备授权 · 离线通用码'
+                  : '设备授权 · 在线兑换'}
           </dd>
         </div>
       ) : null}

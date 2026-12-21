@@ -74,6 +74,11 @@ pub trait SlotLicenses: Send + Sync {
         let _ = vm;
         Err("macOS native nodes are not wired".into())
     }
+    /// A macOS node slot that runs without CRAG licensing (`KIN_DARWIN_CRAG_LICENSE=off`).
+    fn native_license_disabled(&self, vm: &Value) -> bool {
+        let _ = vm;
+        false
+    }
 }
 
 /// A thrown license failure: `CragLicenseError` (typed, carries its message) or any other coded

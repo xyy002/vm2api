@@ -2367,7 +2367,11 @@ impl WiredGatewayRuntime {
                 .with_vm2_engine(Arc::clone(&vm2_risk_engine)),
         );
         let license_verifier: Arc<dyn CragLicenseVerifier> =
-            Arc::new(LocalCragLicenseVerifier::new());
+            Arc::new(LocalCragLicenseVerifier::new().with_darwin_unlicensed(
+                gateway_risk::crag_license::darwin_license_disabled(
+                    std::env::var("KIN_DARWIN_CRAG_LICENSE").ok().as_deref(),
+                ),
+            ));
         let crag_client = Arc::new(
             CragUdsClient::new(
                 cfg.project_root.clone(),

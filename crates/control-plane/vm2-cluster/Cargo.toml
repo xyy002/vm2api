@@ -20,6 +20,8 @@ hex.workspace = true
 # httparse (workspace, already used by vm2-slot): the streamed /build and /images/create answers.
 httparse.workspace = true
 libc.workspace = true
+# memchr (workspace): find the egress-lock capability marker in the darwin crag-v2-core.
+memchr.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 russh.workspace = true
