@@ -324,8 +324,10 @@ rm -r -f ~/.vm2api/native/<摘要>
 - **免授权模式没有任何授权约束**（第 6.1 节）：拿到节点上 `crag-v2-core` 的人可以在任何 Mac 上运行它，不受期限和设备绑定限制，
   加上它是明文、没有 VMP，泄露的代价比授权版高。好处是节点上不再有 `device.json` 和 L1，上一条载荷密钥的风险不存在。
   免授权版本不要发到不完全受控的机器上，也不要和授权版本放在同一个版本目录里。
-- **节点关了 sftp 时启动会卡住**：上传产物用 SFTP。节点 sshd 没有 `Subsystem sftp` 时，启动请求不会报错而是一直挂着，
-  而且在 E2E 里之后再启动同一个槽也一直挂着，只能重启控制面。macOS 默认开着 sftp，改过 `sshd_config` 的机器要确认。
+- **节点要开 sftp**：上传产物用 SFTP。节点 sshd 没有 `Subsystem sftp` 或 sftp 无响应时，打开 SFTP 最多等 15 秒
+  （开通道和 `INIT` 握手各 15 秒，`SFTP_START_TIMEOUT`），之后启动失败并报 `sftp_failed`（`SFTP init: timed out`），
+  不再一直挂着。macOS 默认开着 sftp，改过 `sshd_config` 的机器要确认。上传被中断（例如控制面重启）留下的
+  `native/<digest>.tmp-*` 目录，会在下次上传前按 60 分钟未改动清掉。
 - **未验证**：正式密钥签发的 L1、真实上游推理、长时间运行。
 
 ## 附：相关代码位置

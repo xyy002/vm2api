@@ -21,7 +21,7 @@ use crate::ssh::auth::{AuthMethod, AuthPlan, Credentials};
 use crate::ssh::backoff::{KEEPALIVE_COUNT_MAX, KEEPALIVE_INTERVAL_MS, READY_TIMEOUT_MS};
 use crate::ssh::hostkey::{host_key_algorithm, host_key_digest};
 use crate::ssh::session::{BoxFut, BoxIo, ExecChannel, SshSession};
-use crate::ssh::sftp::{Sftp, SftpClient};
+use crate::ssh::sftp::{SFTP_START_TIMEOUT, Sftp, SftpClient};
 
 /// `{ alg, sha256 }` of the server's host key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,14 +408,20 @@ impl SshSession for RusshSession {
             if let Some(s) = g.as_ref().filter(|s| !s.is_closed()) {
                 return Ok(s.clone() as Arc<dyn Sftp>);
             }
-            let ch = self
-                .handle
-                .channel_open_session()
+            let open = async {
+                let ch = self
+                    .handle
+                    .channel_open_session()
+                    .await
+                    .map_err(open_error)?;
+                ch.request_subsystem(true, "sftp")
+                    .await
+                    .map_err(open_error)?;
+                Ok::<_, SshError>(ch)
+            };
+            let ch = tokio::time::timeout(SFTP_START_TIMEOUT, open)
                 .await
-                .map_err(open_error)?;
-            ch.request_subsystem(true, "sftp")
-                .await
-                .map_err(open_error)?;
+                .map_err(|_| SshError::new("SFTP subsystem: timed out"))??;
             let client = Arc::new(SftpClient::start(Box::new(ch.into_stream())).await?);
             *g = Some(client.clone());
             Ok(client as Arc<dyn Sftp>)

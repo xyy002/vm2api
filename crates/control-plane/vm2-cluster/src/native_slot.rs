@@ -287,6 +287,22 @@ pub async fn load_native_payload(dir: &Path) -> ClusterResult<NativePayload> {
         })
 }
 
+/// Staging dirs untouched this long belong to an upload that was killed (control plane restart,
+/// dropped link) before its own cleanup ran; a live upload adds a file well within it.
+const STALE_STAGING_MINUTES: u32 = 60;
+
+/// Create the private staging dir, first sweeping stale ones a killed upload left behind.
+fn staging_prepare_script(root: &str, staging: &str) -> String {
+    let native = shell_quote(&format!("{root}/native"));
+    format!(
+        "umask 022 && mkdir -p {native} && \
+         {{ find {native} -mindepth 1 -maxdepth 1 -type d -name '*.tmp-*' \
+         -mmin +{STALE_STAGING_MINUTES} -exec rm -rf {{}} + 2>/dev/null || true; }} && \
+         mkdir {}",
+        shell_quote(staging)
+    )
+}
+
 /// `<root>/native/<digest>` exists on the node with a `.complete` mark: uploaded into a private
 /// staging directory and renamed into place, so a slot never starts from half a payload.
 pub async fn ensure_native_payload(
@@ -310,11 +326,7 @@ pub async fn ensure_native_payload(
     let staging = format!("{target}.tmp-{}", rng.hex8());
     run_remote(
         s,
-        &format!(
-            "umask 022 && mkdir -p {} && mkdir {}",
-            shell_quote(&format!("{root}/native")),
-            shell_quote(&staging)
-        ),
+        &staging_prepare_script(root, &staging),
         Some(Duration::from_secs(15)),
         None,
     )
@@ -1598,6 +1610,50 @@ pub async fn refresh_native_slot_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_prepare_sweeps_only_stale_staging_dirs() {
+        let base = std::env::temp_dir().join(format!("vm2-native-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root with space");
+        let native = root.join("native");
+        for d in ["aaaa.tmp-old", "bbbb.tmp-fresh", "cccc"] {
+            std::fs::create_dir_all(native.join(d)).unwrap();
+        }
+        std::fs::write(native.join("dddd.tmp-file"), b"x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        for p in ["aaaa.tmp-old", "cccc", "dddd.tmp-file"] {
+            std::fs::File::open(native.join(p))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let root_s = root.to_str().unwrap();
+        let staging = format!("{root_s}/native/eeee.tmp-new");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(staging_prepare_script(root_s, &staging))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mut left: Vec<String> = std::fs::read_dir(&native)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["bbbb.tmp-fresh", "cccc", "dddd.tmp-file", "eeee.tmp-new"]
+        );
+        // A second upload of the same staging name must still fail rather than share the dir.
+        let again = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(staging_prepare_script(root_s, &staging))
+            .output()
+            .unwrap();
+        assert!(!again.status.success());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn launchctl_print_states() {
