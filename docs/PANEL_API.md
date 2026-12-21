@@ -781,7 +781,7 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 |------|------|------|
 | GET | `/cluster/nodes` | 节点 + `link`（`idle/connecting/ready/backoff/error`）+ `health`（SSH 往返延迟、Docker 可用性）+ `bridge`。管理员可用 `?include_created_by=1` 读取 `created_by`（`source`、`user_id`、`username`），无历史记录时为 `null` |
 | GET | `/cluster/local` | 控制面自身链路：`control`（进程 / 容器 + `network_mode`、监听地址）、`nat`（直连就绪节点看到的 `$SSH_CLIENT` 作公网出口，与本机网卡比对得 `behind_nat`；同一节点回连面板端口得 `inbound`：`open/closed/loopback`）、`docker`（本机 daemon、槽容器数）。服务端缓存 30s，`?refresh=1` 强制重测。super 可读 |
-| POST | `/cluster/nodes/probe` | `{ host, port, username, auth_type: key\|password\|none, private_key?, passphrase?, password?, jump_node_id? }` → `{ host_key, docker, uname, existing_id }`，拨一次即断；`none` 走 SSH none 认证（用户名即令牌，如 InstaBox `ssh -p 2222 ibssh_…@ssh.instabox.sh`），不收也不存任何凭证 |
+| POST | `/cluster/nodes/probe` | `{ host, port, username, auth_type: key\|password\|none, private_key?, passphrase?, password?, jump_node_id? }` → `{ host_key, docker, uname, existing_id }`，拨一次即断；`none` 走 SSH none 认证（用户名即令牌，如 InstaBox `ssh -p 2222 ibssh_…@ssh.instabox.sh`），不收也不存任何凭证；仅 Rust 控制面支持，回退到 legacy Node 时这类节点连不上 |
 | POST | `/cluster/nodes` | probe 同体 + `host_key_sha256`（必须，TOFU 固定）+ `host_key_alg`、`label`。服务端根据当前登录会话或主密钥身份保存并返回 `created_by` |
 | GET / DELETE | `/cluster/nodes/:id` | 删除前不能有节点经它跳转；远端容器不动 |
 | PATCH | `/cluster/nodes/:id` | 编辑名称或 SSH 配置，必须带 `expected_updated_at`（取列表中的 `updated_at`）；返回更新后的公开节点信息 |

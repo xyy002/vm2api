@@ -54,7 +54,7 @@ export function mergeNodeEdit(node, secrets, patch) {
     passphrase: secrets.passphrase,
   }
   const next = { ...before, ...patch }
-  if (!['password', 'key', 'none'].includes(next.auth_type)) {
+  if (!['password', 'key'].includes(next.auth_type)) {
     throw new ClusterError(400, 'invalid_auth_type', '认证方式不合法')
   }
   if (next.auth_type === 'password') {
@@ -64,13 +64,6 @@ export function mergeNodeEdit(node, secrets, patch) {
     if (node.auth_type !== 'password' && !patch.password) {
       throw new ClusterError(400, 'missing_password', '切换认证方式时请填写新密码')
     }
-    next.private_key = null
-    next.passphrase = null
-  } else if (next.auth_type === 'none') {
-    if (has(patch, 'password') || has(patch, 'private_key') || has(patch, 'passphrase')) {
-      throw new ClusterError(400, 'invalid_node_patch', '免密钥认证不能提交密码或私钥字段')
-    }
-    next.password = null
     next.private_key = null
     next.passphrase = null
   } else {

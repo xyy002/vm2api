@@ -33,12 +33,10 @@ export function updateAuthPlanAfterFailure(remainingMethods, failure, getAuthTyp
 
 /**
  * Build an ssh2 `authHandler` from stored credentials.
- * @param {{ username: string, authType: 'key'|'password'|'none', password?: string|null, privateKey?: string|null, passphrase?: string|null }} creds
+ * @param {{ username: string, authType: 'key'|'password', password?: string|null, privateKey?: string|null, passphrase?: string|null }} creds
  */
 export function createAuthHandler(creds) {
   const methods = []
-  // Gateways such as InstaBox carry an access token in the user name and accept RFC 4252 `none`.
-  if (creds.authType === 'none') methods.push({ type: 'none', username: creds.username })
   if (creds.authType === 'key' && creds.privateKey) {
     methods.push({
       type: 'publickey',

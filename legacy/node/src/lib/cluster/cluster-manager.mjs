@@ -111,7 +111,7 @@ export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
   if (!USERNAME_RE.test(username)) throw new ClusterError(400, 'invalid_username', '用户名不合法')
   const label = String(input.label || '').trim() || host
   if (label.length > 64) throw new ClusterError(400, 'invalid_label', '备注过长')
-  const authType = input.auth_type === 'password' || input.auth_type === 'none' ? input.auth_type : 'key'
+  const authType = input.auth_type === 'password' ? 'password' : 'key'
   const password = authType === 'password' ? String(input.password || '') : null
   const privateKey = authType === 'key' ? String(input.private_key || '').trim() : null
   const passphrase = authType === 'key' && input.passphrase ? String(input.passphrase) : null
