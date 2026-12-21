@@ -23,6 +23,8 @@ pub type RelayPaths = Arc<dyn Fn(&str, &str) -> Option<(PathBuf, PathBuf)> + Sen
 /// `checkCragLicense(projectRoot, vm, routing)` with the data plane already forced to CRAG v2.
 pub type CheckLicense = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
+pub type NativeNodeFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 pub struct SlotKernelHealth {
     pub project_root: PathBuf,
     pub list: ListTargets,
@@ -34,6 +36,8 @@ pub struct SlotKernelHealth {
     /// `process.platform === 'linux'` (`localDocker`).
     pub linux: bool,
     pub now_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// `isNativeNodeVm(vm)`: the slot runs on a macOS native node (`None` = never).
+    pub native: Option<NativeNodeFn>,
 }
 
 fn node_id(vm: &Value) -> Option<String> {
@@ -116,9 +120,8 @@ impl vm2_panel::p8::wiring::KernelHealth for SlotKernelHealth {
             == Some("crag")
     }
 
-    /// macOS native nodes are not supported by vm2d (user decision 12-10): never native.
-    fn is_native_node(&self, _vm: &Value) -> bool {
-        false
+    fn is_native_node(&self, vm: &Value) -> bool {
+        self.native.as_ref().is_some_and(|f| f(vm))
     }
 
     fn run_dir(&self, vm: &Value) -> Option<PathBuf> {

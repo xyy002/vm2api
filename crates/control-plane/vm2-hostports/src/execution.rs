@@ -166,10 +166,14 @@ impl ExecDeps {
             dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
             vhost_vsock_usable: false,
             crag_claude_version: crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
-            host: if node_id(vm).is_some() {
-                vm2_cluster::node_boot::node_host_shape()
-            } else {
-                vm2_slot::kernel_config::HostShape::default()
+            // A macOS node slot keeps the node paths and payload its runtime record names.
+            host: match (
+                node_id(vm),
+                vm2_cluster::native_slot::darwin_paths_of(&from_serde(vm)),
+            ) {
+                (Some(_), Some(p)) => vm2_cluster::node_boot::darwin_node_host_shape(&p),
+                (Some(_), None) => vm2_cluster::node_boot::node_host_shape(),
+                (None, _) => vm2_slot::kernel_config::HostShape::default(),
             },
             privilege: vm2_slot::runfiles::Privilege::current(),
         };
@@ -1585,6 +1589,9 @@ impl vm2_kernelops::dataplane::DataplaneOps for HostDataplaneOps {
                 None => unported("kernel_sync"),
             }
         })
+    }
+    fn is_native_node(&self, vm: &Value) -> bool {
+        self.deps.license.native_darwin(vm)
     }
 }
 

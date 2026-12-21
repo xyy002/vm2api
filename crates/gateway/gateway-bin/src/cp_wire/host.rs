@@ -157,11 +157,17 @@ pub struct SupervisorHooks {
     pub node_kvm: OnceLock<Arc<vm2_hostports::node_boot::NodeKvmLicensePublisher>>,
     /// Node slots: push `run/` to the node before the kernel restarts (`host.syncRun`).
     pub node_sync: OnceLock<NodeSync>,
+    /// macOS node slots: kick the launchd kernel job instead of a Docker launch.
+    pub native_kick: OnceLock<NativeKick>,
 }
 
 /// `host.syncRun(vm, slotDir)` of a node slot.
 pub type NodeSync =
     Arc<dyn Fn(Value) -> vm2_hostports::BoxFut<'static, Result<(), String>> + Send + Sync>;
+
+/// `(vm, restart)` → kick a macOS node slot's kernel job.
+pub type NativeKick =
+    Arc<dyn Fn(Value, bool) -> vm2_hostports::BoxFut<'static, Result<(), String>> + Send + Sync>;
 
 fn guest_file(root: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(root.join("docker/kin-kvm/guest").join(name)).ok()
@@ -235,6 +241,26 @@ impl KernelHooks for SupervisorHooks {
 
     fn now_ms(&self) -> i64 {
         now_ms()
+    }
+
+    fn is_native(&self, vm: &Value) -> bool {
+        self.license.native_darwin(vm)
+    }
+
+    fn kick_native<'a>(
+        &'a self,
+        vm: &'a Value,
+        restart: bool,
+    ) -> vm2_hostports::BoxFut<'a, Option<Result<(), String>>> {
+        Box::pin(async move {
+            if !self.is_native(vm) {
+                return None;
+            }
+            Some(match self.native_kick.get() {
+                Some(f) => f(vm.clone(), restart).await,
+                None => Err("native_kick_unavailable".into()),
+            })
+        })
     }
 }
 
@@ -360,6 +386,12 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
             owner: Arc::new(vm2_crag::license::slot::default_slot_owner),
             list_vms: list_vms.clone(),
             device_activation_url: vm2_crag::license::slot::DEVICE_ACTIVATION_URL.into(),
+            node_platform: Some(vm2_jobports::shell::HostSlotShell::cluster_platform(
+                plane.cluster.clone(),
+            )),
+            native_darwin_unlicensed: vm2_crag::license::slot::darwin_license_disabled(
+                env.get("KIN_DARWIN_CRAG_LICENSE"),
+            ),
         },
         host_env.clone(),
         package.clone() as Arc<dyn vm2_crag::license::PackageTrust>,
@@ -421,6 +453,10 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         }),
         linux: cfg!(target_os = "linux"),
         now_ms: Arc::new(vm2_jscompat::time::now_millis),
+        native: Some({
+            let l = license.clone();
+            Arc::new(move |vm: &Value| l.native_darwin(vm))
+        }),
     });
     let inventory = Arc::new(vm2_crag::inventory::RuntimeInventory::new(
         Arc::new(vm2_hostports::crag::HostInventoryProbe {
@@ -499,6 +535,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         kvm: OnceLock::new(),
         node_kvm: OnceLock::new(),
         node_sync: OnceLock::new(),
+        native_kick: OnceLock::new(),
     });
     let _ = hooks.kvm.set(kvm.clone());
     let _ = hooks.node_kvm.set(node_kvm.clone());
@@ -868,7 +905,20 @@ pub fn attach(plane: &crate::cp_wire::slots::SlotPlane, host: &Arc<HostPlane>) {
             .map_err(|e| e.message)
         })
     });
+    let mgr = plane.cluster.clone();
+    let kick: NativeKick = Arc::new(move |vm: Value, restart: bool| {
+        let mgr = mgr.clone();
+        Box::pin(async move {
+            let node_id = vm2_hostports::host::node_id(&vm).unwrap_or_default();
+            let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+            tracing::info!(vm = %id, restart, "[native] kick kernel job");
+            vm2_cluster::native_slot::kick_native_kernel(&mgr, &node_id, id, restart)
+                .await
+                .map_err(|e| format!("{}: {}", e.code, e.message))
+        })
+    });
     if let Some(h) = host.supervisor_hooks.get() {
         let _ = h.node_sync.set(sync);
+        let _ = h.native_kick.set(kick);
     }
 }

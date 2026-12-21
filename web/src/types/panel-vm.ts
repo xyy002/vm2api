@@ -212,10 +212,12 @@ export type CragLicenseStatus = {
     | 'not_yet_valid'
     | 'invalid'
     | 'unconfigured'
+    /** macOS node slot with licensing switched off (`KIN_DARWIN_CRAG_LICENSE=off`). */
+    | 'disabled'
   valid: boolean
   vm_id: string
-  /** offline: CRAGU1 universal code. online: device-bound CRAGL1. */
-  kind?: 'offline' | 'online'
+  /** offline: CRAGU1 universal code. online: device-bound CRAGL1. disabled: no license. */
+  kind?: 'offline' | 'online' | 'disabled'
   /** kernel: all slots; device: one VM; host: one subscription seat. */
   scope?: 'kernel' | 'device' | 'host'
   seat?: number

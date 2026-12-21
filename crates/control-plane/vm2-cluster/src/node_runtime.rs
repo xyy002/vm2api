@@ -106,6 +106,38 @@ impl NodeSlotRuntime {
             })
     }
 
+    /// The slot lives on a macOS node (launchd CRAG kernel, no Docker).
+    pub async fn native(&self, vm: &JsObject) -> Option<String> {
+        let node = Self::node_of(vm)?;
+        (self.mgr.node_platform(&node).await == "darwin").then_some(node)
+    }
+
+    async fn native_boot(&self, vm: &JsObject, recreate: bool, reload: bool) -> BootResult {
+        let ns = match self.session(vm).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let bs = BootSession {
+            ns: &ns,
+            rng: &*self.rng,
+        };
+        let relays = ManagerRelays(self.mgr.clone());
+        let mut v = JsValue::Object(vm.clone());
+        let r = crate::native_slot::start_native_slot(
+            &self.mgr,
+            &bs,
+            &self.state,
+            &*self.env,
+            &relays,
+            &mut v,
+            recreate,
+            reload,
+        )
+        .await;
+        self.persist(&v, &r);
+        r
+    }
+
     fn persist(&self, vm: &JsValue, r: &BootResult) {
         if !r.ok {
             return;
@@ -120,6 +152,9 @@ impl NodeSlotRuntime {
     /// `startRemoteSlot(vm, projectRoot, { recreate, pinnedImageId })` (the record is updated in
     /// place and the runtime persisted).
     pub async fn start(&self, vm: &JsObject, args: &StartArgs) -> BootResult {
+        if self.native(vm).await.is_some() {
+            return self.native_boot(vm, args.recreate, false).await;
+        }
         let ns = match self.session(vm).await {
             Ok(s) => s,
             Err(r) => return r,
@@ -160,16 +195,29 @@ impl NodeSlotRuntime {
         };
         let relays = ManagerRelays(self.mgr.clone());
         let mut v = JsValue::Object(vm.clone());
-        let out = refresh_docker_slot_payload(
-            &bs,
-            &self.state,
-            &*self.env,
-            &*self.images,
-            &relays,
-            &mut v,
-            recreate,
-        )
-        .await;
+        let out = if ns.host.platform == "darwin" {
+            crate::native_slot::refresh_native_slot_payload(
+                &self.mgr,
+                &bs,
+                &self.state,
+                &*self.env,
+                &relays,
+                &mut v,
+                recreate,
+            )
+            .await
+        } else {
+            refresh_docker_slot_payload(
+                &bs,
+                &self.state,
+                &*self.env,
+                &*self.images,
+                &relays,
+                &mut v,
+                recreate,
+            )
+            .await
+        };
         if out.get("restarted") == Some(&serde_json::Value::Bool(true)) {
             if let (Some(id), Some(JsValue::Object(rt))) =
                 (v.get("id").map(JsValue::to_js_string), v.get("runtime"))
@@ -284,6 +332,20 @@ impl NodeSlotRuntime {
         let mut cleared = crate::node_files::wipe_slot_credentials(&*ns.conn.session, &remote_dir)
             .await
             .map_err(|e| e.message)?;
+        if ns.host.platform == "darwin" {
+            let native = crate::node_files::wipe_slot_paths(
+                &*ns.conn.session,
+                &remote_dir,
+                crate::node_files::NATIVE_WIPE_CREDENTIAL_PATHS,
+            )
+            .await
+            .map_err(|e| e.message)?;
+            for label in native {
+                if !cleared.contains(&label) {
+                    cleared.push(label);
+                }
+            }
+        }
         if is_custom_kvm {
             let client = KvmSlotAgentClient::new(
                 SshKvmSlotAgentRpc::new(self.mgr.clone(), node_id, vm_id),
@@ -320,6 +382,9 @@ impl NodeSlotRuntime {
 
     /// `reloadRemoteSlot(vm, projectRoot)`.
     pub async fn reload_node(&self, vm: &JsObject) -> BootResult {
+        if self.native(vm).await.is_some() {
+            return self.native_boot(vm, false, true).await;
+        }
         let ns = match self.session(vm).await {
             Ok(s) => s,
             Err(r) => return r,
@@ -374,7 +439,17 @@ impl SlotRuntime for NodeSlotRuntime {
             if Self::node_of(vm).is_none() {
                 return self.inner.stop(vm).await;
             }
-            let r = stop_remote_slot(&self.mgr, vm).await;
+            let r = match self.native(vm).await {
+                Some(node) => {
+                    crate::native_slot::stop_native_slot(
+                        &self.mgr,
+                        &node,
+                        &JsValue::Object(vm.clone()),
+                    )
+                    .await
+                }
+                None => stop_remote_slot(&self.mgr, vm).await,
+            };
             Halt {
                 ok: r["ok"] == serde_json::json!(true),
                 error: r["error"].as_str().map(str::to_string),
@@ -408,7 +483,17 @@ impl SlotRuntime for NodeSlotRuntime {
             if Self::node_of(vm).is_none() {
                 return self.inner.destroy(vm, reclaim_seat).await;
             }
-            let r = destroy_remote_slot(&self.mgr, vm).await;
+            let r = match self.native(vm).await {
+                Some(node) => {
+                    crate::native_slot::destroy_native_slot(
+                        &self.mgr,
+                        &node,
+                        &JsValue::Object(vm.clone()),
+                    )
+                    .await
+                }
+                None => destroy_remote_slot(&self.mgr, vm).await,
+            };
             let ok = r["teardownConfirmed"] == serde_json::json!(true);
             Destroy {
                 ok,
@@ -429,6 +514,20 @@ impl SlotRuntime for NodeSlotRuntime {
             // The container half of `diagnoseSlotServices` for a node slot; kernel health
             // through the relay is the inner runtime's (same socket path as a local slot).
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if let Some(node) = self.native(vm).await {
+                let running = crate::native_slot::native_status(&self.mgr, &node, &id)
+                    .await
+                    .is_ok_and(|s| s.state == "running");
+                return Diagnosis {
+                    ok: running,
+                    checks: vec![(
+                        "container".into(),
+                        if running { "ok" } else { "error" }.into(),
+                        (!running).then(|| "launchd_service_not_running".into()),
+                    )],
+                    raw: to_js(&serde_json::json!({"ok": running})),
+                };
+            }
             let running = match self.session(vm).await {
                 Ok(ns) => matches!(
                     crate::remote_slot::inspect(&ns, &vm2_slot::naming::container_name(&id)).await,

@@ -372,6 +372,13 @@ pub static ENV_TABLE: &[EnvSpec] = &[
         node_ref: "src/lib/cluster/native-payload.mjs:31",
     },
     EnvSpec {
+        name: "KIN_DARWIN_CRAG_LICENSE",
+        group: "cluster",
+        default_hint: Some("''"),
+        purpose: "=off 时 macOS 节点槽不走 CRAG 授权（须配合 darwin-unlicensed 构建的 crag-v2-core）",
+        node_ref: "",
+    },
+    EnvSpec {
         name: "KIN_DATA_DIR",
         group: "admin",
         default_hint: Some("path.resolve(env.KIN_PROJECT_ROOT || PROJECT_DEFAULT"),

@@ -1188,6 +1188,7 @@ pub struct LocalCragLicenseVerifier {
     expected_issuer_id: Option<String>,
     expected_payload_key_id: Option<String>,
     host_machine_id_file: Option<PathBuf>,
+    darwin_unlicensed: bool,
     trust_cache: RwLock<TrustCacheState>,
 }
 
@@ -1204,6 +1205,7 @@ impl LocalCragLicenseVerifier {
             expected_issuer_id: None,
             expected_payload_key_id: None,
             host_machine_id_file: None,
+            darwin_unlicensed: false,
             trust_cache: RwLock::new(TrustCacheState::default()),
         }
     }
@@ -1219,6 +1221,7 @@ impl LocalCragLicenseVerifier {
             expected_issuer_id: Some(expected_issuer_id.into()),
             expected_payload_key_id,
             host_machine_id_file: None,
+            darwin_unlicensed: false,
             trust_cache: RwLock::new(TrustCacheState::default()),
         }
     }
@@ -1230,6 +1233,7 @@ impl LocalCragLicenseVerifier {
             expected_issuer_id: None,
             expected_payload_key_id: None,
             host_machine_id_file: None,
+            darwin_unlicensed: false,
             trust_cache: RwLock::new(TrustCacheState::default()),
         }
     }
@@ -1237,6 +1241,13 @@ impl LocalCragLicenseVerifier {
     /// Override host machine-id file path (defaults to `/run/crag-host-machine-id` when checking host subscriptions).
     pub fn with_host_machine_id_file(mut self, path: PathBuf) -> Self {
         self.host_machine_id_file = Some(path);
+        self
+    }
+
+    /// `KIN_DARWIN_CRAG_LICENSE=off`: admit macOS node slots without a registration (their
+    /// core is built without the license chain).
+    pub fn with_darwin_unlicensed(mut self, on: bool) -> Self {
+        self.darwin_unlicensed = on;
         self
     }
 
@@ -1341,6 +1352,9 @@ impl LocalCragLicenseVerifier {
         }
         if !is_valid_vm_id(&vm.vm_id) {
             return Err(CragLicenseVerdict::denied("license_unconfigured"));
+        }
+        if self.darwin_unlicensed && native_platform_uuid(project_root, vm).is_some() {
+            return Ok(CragLicenseVerdict::Allowed);
         }
 
         let authority = self.resolve_authority(project_root, vm)?;
@@ -1637,11 +1651,62 @@ fn read_slot_vm_meta(project_root: &Path, vm_id: &str) -> (bool, Option<String>)
     (is_kvm, guest_mid)
 }
 
+/// `KIN_DARWIN_CRAG_LICENSE`: only an explicit off value disables macOS slot licensing.
+pub fn darwin_license_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+/// The `IOPlatformUUID` the control plane recorded for a slot that launchd runs on a macOS
+/// node (`vms/<id>/crag-platform-uuid`, written only for those slots). Such a slot's device
+/// record binds `sha256(uuid)`, not `vms/<id>/machine-id`.
+fn native_platform_uuid(project_root: &Path, vm: &VmRuntimeRecord) -> Option<String> {
+    if vm.is_kvm {
+        return None;
+    }
+    let vms = project_root.join("vms");
+    // Checked first: the file is absent for every other slot, so this costs one stat there.
+    let file = vms.join(vm.vm_id.as_str()).join("crag-platform-uuid");
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 128 {
+        return None;
+    }
+    let uuid = fs::read_to_string(&file).ok()?.trim().to_owned();
+    if !(16..=64).contains(&uuid.len()) || !uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    let record = vms.join(format!("{}.json", vm.vm_id));
+    let meta = fs::symlink_metadata(&record).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record).ok()?).ok()?;
+    let on_node = val
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|n| !n.trim().is_empty());
+    let kvm = val
+        .get("runtime")
+        .and_then(|r| r.get("type"))
+        .or_else(|| val.get("runtime_type"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| is_kvm_runtime_type(t.trim()));
+    (on_node && !kvm).then_some(uuid)
+}
+
 fn load_verified_device(
     project_root: &Path,
     vm: &VmRuntimeRecord,
     license_dir: &Path,
 ) -> Result<CragDeviceRecord, CragLicenseVerdict> {
+    if let Some(uuid) = native_platform_uuid(project_root, vm) {
+        return read_device_record(vm, license_dir, &sha256_hex(uuid.as_bytes()));
+    }
     let machine_file = project_root
         .join("vms")
         .join(vm.vm_id.as_str())
@@ -1675,8 +1740,14 @@ fn load_verified_device(
             None => return Err(CragLicenseVerdict::denied("license_unconfigured")),
         }
     }
-    let expected_hash = sha256_hex(machine.as_bytes());
+    read_device_record(vm, license_dir, &sha256_hex(machine.as_bytes()))
+}
 
+fn read_device_record(
+    vm: &VmRuntimeRecord,
+    license_dir: &Path,
+    expected_hash: &str,
+) -> Result<CragDeviceRecord, CragLicenseVerdict> {
     let device_text = read_private_file(&license_dir.join("device.json"))?;
     let device: CragDeviceRecord = serde_json::from_str(&device_text)
         .map_err(|_| CragLicenseVerdict::denied("license_invalid"))?;
@@ -2333,6 +2404,81 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mac_node_slot_binds_platform_uuid_and_honours_the_license_switch() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp =
+            std::env::temp_dir().join(format!("gateway-risk-crag-mac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-13");
+        let lic_dir = vm_dir.join("run").join("crag-license");
+        fs::create_dir_all(&lic_dir).unwrap();
+        fs::set_permissions(&lic_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // `ensure_machine_id` also leaves a Linux-style id here; it must not decide a Mac slot.
+        fs::write(vm_dir.join("machine-id"), format!("{}\n", "f".repeat(32))).unwrap();
+        let device = vec_device();
+        let dev_path = lic_dir.join("device.json");
+        let reg_path = lic_dir.join("registration.code");
+        fs::write(&dev_path, serde_json::to_string(&device).unwrap()).unwrap();
+        fs::write(&reg_path, format!("{VEC_CRAGL1}\n")).unwrap();
+        fs::set_permissions(&dev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-13"),
+            dataplane: CompactString::const_new("crag"),
+            ..VmRuntimeRecord::default()
+        };
+        let licensed = LocalCragLicenseVerifier::with_fixed_authority(vec_authority());
+        let check = |v: &LocalCragLicenseVerifier| v.check_slot(&tmp, &vm, VEC_ISSUED_AT);
+
+        // A Docker-style slot binds `machine-id`, which does not match this device record.
+        assert_eq!(check(&licensed).code(), Some("license_binding_mismatch"));
+
+        // On a macOS node the device record binds sha256(IOPlatformUUID). The vector's device
+        // hash is sha256 of this 32-hex text, which is also a valid platform UUID shape.
+        let record = tmp.join("vms").join("vm-13.json");
+        fs::write(&record, r#"{"id":"vm-13","node_id":"mac"}"#).unwrap();
+        fs::write(
+            vm_dir.join("crag-platform-uuid"),
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90\n",
+        )
+        .unwrap();
+        assert_eq!(check(&licensed), CragLicenseVerdict::Allowed);
+        fs::write(
+            &record,
+            r#"{"id":"vm-13","node_id":"mac","runtime":{"type":"kvm"}}"#,
+        )
+        .unwrap();
+        // Not a Mac slot: KVM rules apply, and they need the guest machine id.
+        assert_eq!(check(&licensed).code(), Some("license_unconfigured"));
+        fs::write(&record, r#"{"id":"vm-13","node_id":"mac"}"#).unwrap();
+
+        // License switched off: a Mac slot needs no registration, other slots still do.
+        fs::remove_file(&reg_path).unwrap();
+        fs::remove_file(&dev_path).unwrap();
+        let unlicensed = LocalCragLicenseVerifier::with_fixed_authority(vec_authority())
+            .with_darwin_unlicensed(true);
+        assert_eq!(check(&licensed).code(), Some("license_required"));
+        assert_eq!(check(&unlicensed), CragLicenseVerdict::Allowed);
+        fs::write(&record, r#"{"id":"vm-13"}"#).unwrap();
+        assert_eq!(check(&unlicensed).code(), Some("license_required"));
+        fs::write(&record, r#"{"id":"vm-13","node_id":"mac"}"#).unwrap();
+        fs::remove_file(vm_dir.join("crag-platform-uuid")).unwrap();
+        assert_eq!(check(&unlicensed).code(), Some("license_required"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn darwin_license_switch_parses_explicit_off_only() {
+        for v in ["off", "OFF", " 0 ", "false", "no"] {
+            assert!(darwin_license_disabled(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("on"), Some("1"), Some("true")] {
+            assert!(!darwin_license_disabled(v), "{v:?}");
+        }
     }
 
     #[test]

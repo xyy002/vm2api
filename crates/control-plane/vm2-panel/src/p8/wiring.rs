@@ -431,6 +431,22 @@ pub struct FsSlotLicenses {
     /// `listVms` → `getVm` for the grant distribution.
     pub list_vms: ListVms,
     pub remote: Option<Arc<dyn RemoteGrant>>,
+    /// The cluster manager for macOS native slots (platform UUID, license publication).
+    pub cluster: Option<Arc<vm2_cluster::manager::ClusterManager>>,
+}
+
+impl FsSlotLicenses {
+    fn native_node(
+        &self,
+        vm: &Value,
+    ) -> Option<(Arc<vm2_cluster::manager::ClusterManager>, String)> {
+        let mgr = self.cluster.clone()?;
+        let node = vm
+            .get("node_id")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())?;
+        Some((mgr, node.to_owned()))
+    }
 }
 
 fn license_answer(
@@ -532,7 +548,7 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             return;
         };
         for vm in (self.list_vms)() {
-            if super::super::handlers::crag::is_codex(&vm) {
+            if super::super::handlers::crag::is_codex(&vm) || self.license.native_darwin(&vm) {
                 continue;
             }
             let node = vm
@@ -546,6 +562,35 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
                 let _ = self.license.project_local_grant(&vm, &code);
             }
         }
+    }
+    async fn refresh_native_platform(&self, vm: &Value) -> Result<(), String> {
+        let (mgr, node) = self
+            .native_node(vm)
+            .ok_or_else(|| "cluster manager unavailable".to_owned())?;
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        let uuid = vm2_cluster::native_slot::node_platform_uuid(&mgr, &node)
+            .await
+            .map_err(|e| e.message)?;
+        self.license
+            .store_native_platform_uuid(id, &uuid)
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+    async fn publish_native_license(&self, vm: &Value) -> Result<(), String> {
+        let (mgr, node) = self
+            .native_node(vm)
+            .ok_or_else(|| "cluster manager unavailable".to_owned())?;
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        let files = self
+            .license
+            .native_license_files(vm)
+            .map_err(|e| e.message)?;
+        vm2_cluster::native_slot::publish_node_license(&mgr, &node, id, &files)
+            .await
+            .map_err(|e| e.message)
+    }
+    fn native_license_disabled(&self, vm: &Value) -> bool {
+        self.license.native_unlicensed(vm)
     }
 }
 

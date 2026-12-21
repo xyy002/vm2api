@@ -594,13 +594,6 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
     ) -> vm2_slot::lifecycle::BoxFut<'a, Result<bool, vm2_slot::lifecycle::StepError>> {
         Box::pin(async move {
             let native = self.0.node_platform(node_id).await == "darwin";
-            if crag_selected && native {
-                return Err(vm2_slot::lifecycle::StepError::new(
-                    409,
-                    "crag_v2_unsupported_placement",
-                    "此机器不支持 CRAG，只安装标准内核",
-                ));
-            }
             // SLOT_CAPS_NODE = Set(['codex']) (placement.mjs:70): Linux Docker/KVM node slots
             // support Codex (kernel runs on the control plane); macOS native or host runtime do not.
             if codex_create && (native || runtime == "host") {
@@ -608,6 +601,14 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
                     400,
                     "remote_unsupported",
                     "集群节点上的虚拟机暂不支持此操作",
+                ));
+            }
+            // A macOS node runs CRAG slots only (launchd `crag-v2-core`, device-bound L1).
+            if native && !crag_selected {
+                return Err(vm2_slot::lifecycle::StepError::new(
+                    409,
+                    "native_dataplane_unsupported",
+                    "macOS 原生节点只运行 CRAG 槽位",
                 ));
             }
             self.0
@@ -626,7 +627,7 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
                 },
             )
             .await;
-            let arch_ok = preflight
+            let arch = preflight
                 .get("checks")
                 .and_then(|c| c.as_array())
                 .and_then(|arr| {
@@ -634,9 +635,10 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
                         .find(|c| c.get("id").and_then(|v| v.as_str()) == Some("arch"))
                 })
                 .and_then(|c| c.get("ok"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if crag_selected && !arch_ok {
+                .and_then(|v| v.as_bool());
+            // On a Mac a missing arch check means the probe itself failed (host facts
+            // unreadable), which is a preflight failure, not a machine without CRAG.
+            if crag_selected && (arch == Some(false) || (!native && arch.is_none())) {
                 return Err(vm2_slot::lifecycle::StepError::new(
                     409,
                     "crag_v2_unsupported_placement",
@@ -650,7 +652,8 @@ impl vm2_slot::lifecycle::ClusterPort for ManagerClusterPort {
                     "目标节点预检未通过",
                 ));
             }
-            Ok(!native && arch_ok)
+            // The darwin preflight's arch check is arm64 and its payload check is the CRAG build.
+            Ok(arch == Some(true))
         })
     }
 }

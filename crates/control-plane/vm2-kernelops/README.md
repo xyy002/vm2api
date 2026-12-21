@@ -19,7 +19,7 @@ Departures from Node: `DIFFERENCES.md` (S6c-1..8).
 1. **Kernel health** (inventory probe): `SlotKernelHealth { project_root, list: listVms→getVm,
    routing, run_root: KIN_SLOT_RUN_ROOT, relay_paths: |node, vm| mgr.slot_relay_paths(..),
    check: |vm| FsLicense::check_license(&{...vm, dataplane:'crag', crag_kernel_version:'v2'}, "crag", true),
-   linux: cfg!(linux), now_ms }` → `DockerInventoryProbe { engine, kernel: Arc<SlotKernelHealth>, run_root }`
+   linux: cfg!(linux), now_ms, native: |vm| FsLicense::native_darwin(vm) }` → `DockerInventoryProbe { engine, kernel: Arc<SlotKernelHealth>, run_root }`
    → `RuntimeInventory::new(probe, license, env)`.
 2. **Subscription host**: `SlotSubscriptionHost { registry: LifecycleRegistry(lifecycle),
    routing, trust: FsTrust { license, package }, kvm: KvmProjection(DockerGuestTransport, FsLicense,

@@ -82,8 +82,8 @@ pub fn vm_node_id(vm: &JsValue) -> Option<&str> {
     str_field(vm.get("node_id"))
 }
 
-/// `slotHost(vm).bakedKernel && !host.native`: a slot on a (Linux) cluster node.
-/// macOS native nodes are not supported (S10-05), so every node slot qualifies.
+/// `slotHost(vm).bakedKernel`: a slot on a cluster node. Slots on macOS nodes qualify too; the
+/// guards drop them through `SlotShell::native_host` before exec'ing (S10-05).
 pub fn baked_kernel(vm: &JsValue) -> bool {
     vm_node_id(vm).is_some()
 }

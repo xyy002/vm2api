@@ -83,7 +83,7 @@ fn disk_line(target: &str) -> String {
 
 const DISK_MOUNTS_LINUX: &str = "df -Pkl -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x cgroup2   -x proc -x sysfs -x devpts -x securityfs -x pstore -x bpf -x tracefs   -x hugetlbfs -x mqueue -x debugfs -x configfs -x fusectl -x nsfs 2>/dev/null   | awk 'NR>1 && index($1,\"/dev/\")==1 {print \"diskmnt\", $1, $6, $2, $3, $4}'";
 
-/// `NODE_HOST_COMMAND` (Linux; macOS nodes are not supported by the Rust control plane).
+/// `NODE_HOST_COMMAND` (Linux).
 pub fn node_host_command() -> String {
     let script = [
         "grep \"^cpu \" /proc/stat | sed \"s/^cpu /cpustat0 /\" 2>/dev/null || true".to_string(),
@@ -98,6 +98,24 @@ pub fn node_host_command() -> String {
         "done".into(),
         "sleep 0.2".into(),
         "grep \"^cpu \" /proc/stat | sed \"s/^cpu /cpustat1 /\" 2>/dev/null || true".into(),
+    ]
+    .join("\n");
+    format!("sh -c {}", shell_quote(&script))
+}
+
+const DISK_MOUNTS_DARWIN: &str = "df -Pkl 2>/dev/null | awk 'NR>1 && index($1,\"/dev/\")==1 {print \"diskmnt\", $1, $6, $2, $3, $4}'";
+
+/// `NODE_HOST_COMMAND_DARWIN`: the same lines and units as /proc. Available = free + inactive +
+/// speculative + purgeable pages; slot memory (`cg`) = RSS of the processes under ~/.vm2api.
+pub fn node_host_command_darwin() -> String {
+    let script = [
+        "echo \"ncpu $(sysctl -n hw.ncpu)\"".to_string(),
+        "echo \"load $(sysctl -n vm.loadavg | tr -d '{}')\"".into(),
+        "echo \"MemTotal: $(( $(sysctl -n hw.memsize) / 1024 ))\"".into(),
+        "vm_stat | awk -v ps=\"$(sysctl -n hw.pagesize)\" '/^Pages (free|inactive|speculative|purgeable):/{gsub(/\\./,\"\",$NF); n+=$NF} END{print \"MemAvailable:\", int(n*ps/1024)}'".into(),
+        "ps -axo rss=,command= | awk -v root=\"$HOME/.vm2api/\" 'index($0, root) && !index($0, \"awk -v root\"){s+=$1} END{print \"cg\", s*1024, 0}'".into(),
+        disk_line("\"$HOME\""),
+        DISK_MOUNTS_DARWIN.into(),
     ]
     .join("\n");
     format!("sh -c {}", shell_quote(&script))
@@ -254,4 +272,32 @@ pub fn parse_node_stats(stdout: &str) -> Option<Value> {
         m.insert("disks".into(), Value::Array(disks));
     }
     Some(Value::Object(m))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_tests {
+    #[test]
+    fn darwin_host_command_reads_this_mac() {
+        let cmd = super::node_host_command_darwin();
+        let script = cmd.strip_prefix("sh -c ").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("eval {script}"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stats = super::parse_node_stats(&stdout).expect("stats");
+        assert!(
+            stats["cpu_count"].as_f64().unwrap_or(0.0) >= 1.0,
+            "{stats}\n{stdout}"
+        );
+        assert!(
+            stats["mem_total"].as_f64().unwrap_or(0.0) > 0.0,
+            "{stats}\n{stdout}"
+        );
+        assert!(
+            stats["disk_total"].as_f64().unwrap_or(0.0) > 0.0,
+            "{stats}\n{stdout}"
+        );
+    }
 }

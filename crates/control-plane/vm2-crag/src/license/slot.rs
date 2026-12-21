@@ -70,6 +70,9 @@ pub fn default_slot_owner(vm: &Value) -> (u32, u32) {
 /// `slotRuntimeOwner(vm)` → (uid, gid).
 pub type OwnerFn = Arc<dyn Fn(&Value) -> (u32, u32) + Send + Sync>;
 
+/// Node id → its stored platform (`darwin` | `linux`).
+pub type NodePlatformFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Construction parameters of [`FsLicense`].
 #[derive(Clone)]
 pub struct FsLicenseConfig {
@@ -83,6 +86,27 @@ pub struct FsLicenseConfig {
     /// `listVms` + `getVm` (for the shared universal grant scan).
     pub list_vms: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub device_activation_url: String,
+    /// The stored platform of a cluster node (`darwin` | `linux`), for records that do not
+    /// carry `node_platform`. `None` = only the record decides.
+    pub node_platform: Option<NodePlatformFn>,
+    /// `KIN_DARWIN_CRAG_LICENSE=off`: macOS node slots run an unlicensed CRAG core, so they
+    /// need no L1 and none is published to the node.
+    pub native_darwin_unlicensed: bool,
+}
+
+/// `KIN_DARWIN_CRAG_LICENSE`: only an explicit off value disables macOS slot licensing.
+pub fn darwin_license_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+/// An `IOPlatformUUID` as `ioreg` prints it (the macOS kernel binds L1 to sha256 of this text).
+pub fn valid_platform_uuid(uuid: &str) -> bool {
+    (16..=64).contains(&uuid.len()) && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// The file-backed license layer.
@@ -136,7 +160,119 @@ impl FsLicense {
     }
 
     fn authority(&self, vm: Option<&Value>, prefer_installed: bool) -> LResult<PackageAuthority> {
+        // A macOS node slot has no installed tree here; its kernel trusts the package key.
+        let vm = vm.filter(|v| !self.native_darwin(v));
         self.trust.slot_authority(vm, prefer_installed)
+    }
+
+    /// A CRAG slot that launchd runs on a macOS cluster node (machine id = `IOPlatformUUID`).
+    pub fn native_darwin(&self, vm: &Value) -> bool {
+        if !js::truthy(vm.get("node_id")) || is_kvm_runtime(vm) {
+            return false;
+        }
+        if matches!(s(vm, "node_platform"), "darwin" | "macos") {
+            return true;
+        }
+        let node = match vm.get("node_id") {
+            Some(Value::String(n)) => n.clone(),
+            Some(o) => js::stringify(o),
+            None => return false,
+        };
+        self.cfg
+            .node_platform
+            .as_ref()
+            .is_some_and(|f| f(&node) == "darwin")
+    }
+
+    /// A macOS node slot whose licensing is switched off (`KIN_DARWIN_CRAG_LICENSE=off`).
+    pub fn native_unlicensed(&self, vm: &Value) -> bool {
+        self.cfg.native_darwin_unlicensed && self.native_darwin(vm)
+    }
+
+    /// What every license reader sees for a [`Self::native_unlicensed`] slot: valid, device
+    /// scoped (never host-bound), no expiry.
+    fn unlicensed_view(vm_id: &str) -> LicenseView {
+        LicenseView(json!({
+            "status": "disabled",
+            "valid": true,
+            "vm_id": vm_id,
+            "kind": "disabled",
+            "scope": "device",
+        }))
+    }
+
+    fn platform_uuid_file(&self, vm_id: &str) -> PathBuf {
+        self.root()
+            .join("vms")
+            .join(vm_id)
+            .join("crag-platform-uuid")
+    }
+
+    /// Record the `IOPlatformUUID` of the Mac that runs this slot; `Ok(true)` when it changed.
+    pub fn store_native_platform_uuid(&self, vm_id: &str, uuid: &str) -> CragResult<bool> {
+        let uuid = crate::host_id::js_trim(uuid);
+        if !license_vm_id(vm_id) || !valid_platform_uuid(uuid) {
+            return Err(LicenseError::new("license_unconfigured").into());
+        }
+        let file = self.platform_uuid_file(vm_id);
+        if self.read_platform_uuid_file(&file).ok().as_deref() == Some(uuid) {
+            return Ok(false);
+        }
+        let dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!(".crag-platform-uuid.{}", self.env.random_uuid()));
+        let r: CragResult<()> = (|| {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(format!("{uuid}\n").as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &file)?;
+            Ok(())
+        })();
+        fsx::rm_force(&tmp);
+        r.map(|()| true)
+    }
+
+    fn read_platform_uuid_file(&self, file: &Path) -> LResult<String> {
+        let bad = || LicenseError::new("license_unconfigured");
+        let mut f = fsx::open_read_nofollow(file).map_err(|_| bad())?;
+        let st = fsx::fstat(&f).map_err(|_| bad())?;
+        if !st.is_file() || st.size > 128 {
+            return Err(bad());
+        }
+        let b = fsx::read_at_start(&mut f, 129).map_err(|_| bad())?;
+        let text = String::from_utf8_lossy(&b).into_owned();
+        let uuid = crate::host_id::js_trim(&text);
+        if !valid_platform_uuid(uuid) {
+            return Err(bad());
+        }
+        Ok(uuid.to_string())
+    }
+
+    /// `device.json` and `registration.code` of a macOS node slot as its kernel reads them
+    /// from the node's `run/crag-license` (absent files are left out).
+    pub fn native_license_files(&self, vm: &Value) -> CragResult<Vec<(String, String)>> {
+        if self.native_unlicensed(vm) {
+            // Publishing nothing also clears files left on the node from a licensed period.
+            return Ok(Vec::new());
+        }
+        let dir = self.license_directory(vm)?;
+        let mut out = Vec::new();
+        for name in ["device.json", "registration.code"] {
+            match self.read_private(&dir.join(name)) {
+                Ok(t) => out.push((name.to_string(), t)),
+                Err(e) if e.code == "ENOENT" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     /// `cragLicenseDirectory(projectRoot, vm)`.
@@ -359,10 +495,13 @@ impl FsLicense {
     ) -> CragResult<DeviceContext> {
         let kvm = is_kvm_runtime(vm);
         let node = js::truthy(vm.get("node_id"));
-        if !subscription && (node || kvm) {
+        let native = self.native_darwin(vm);
+        if !subscription && (node || kvm) && !native {
             return Err(LicenseError::new("license_unconfigured").into());
         }
-        let machine = if kvm && !node {
+        let machine = if native {
+            self.read_platform_uuid_file(&self.platform_uuid_file(s(vm, "id")))?
+        } else if kvm && !node {
             self.read_kvm_subscription_machine_id(vm, false)?
         } else {
             let t = std::fs::read(self.machine_file(vm))
@@ -465,6 +604,7 @@ impl FsLicense {
             || (runtime != "docker" && !kvm)
             || platform == "darwin"
             || platform == "macos"
+            || self.native_darwin(vm)
         {
             return fail("license_unconfigured");
         }
@@ -789,6 +929,13 @@ impl FsLicense {
         initialize: bool,
         prefer: bool,
     ) -> (LicenseView, Option<String>, Option<String>) {
+        if self.native_unlicensed(vm) {
+            return (
+                Self::unlicensed_view(s(vm, "id")),
+                Some(String::new()),
+                None,
+            );
+        }
         let mut ctx_code: Option<String> = None;
         let r: CragResult<(LicenseView, Option<String>, Option<String>)> = (|| {
             let dir = self.license_directory(vm)?;
@@ -810,7 +957,9 @@ impl FsLicense {
                 };
             }
             let now = self.env.now_s();
-            if stored.starts_with("CRAGU1.") {
+            // macOS node slots take device-bound L1 only: no installation grant reaches them.
+            let native = self.native_darwin(vm);
+            if stored.starts_with("CRAGU1.") && !native {
                 let a = self.authority(Some(vm), prefer)?;
                 let lic = token::verify_universal(&stored, &a.public_key, &a.key_id, now)?;
                 let chosen = if lic.get("valid") == Some(&Value::Bool(true)) {
@@ -820,7 +969,7 @@ impl FsLicense {
                 };
                 return Ok(self.with_machine_code(vm, chosen, initialize));
             }
-            if !stored.starts_with("CRAGL1.") {
+            if !stored.starts_with("CRAGL1.") && !native {
                 if let Some(grant) = self.shared_universal_license(vm, prefer)? {
                     return Ok(self.with_machine_code(vm, grant, initialize));
                 }
@@ -828,6 +977,13 @@ impl FsLicense {
             if stored.is_empty() {
                 let target = self.authority(Some(vm), prefer)?;
                 let absent = LicenseView::failure(s(vm, "id"), "license_required");
+                if native {
+                    if !initialize && !fsx::exists(&self.platform_uuid_file(s(vm, "id"))) {
+                        return Ok((absent, Some(String::new()), None));
+                    }
+                    let ctx = self.device_context(vm, initialize, false)?;
+                    return Ok((absent, Some(ctx.machine_code), Some(target.key_id)));
+                }
                 if js::truthy(vm.get("node_id")) {
                     return Ok((absent, Some(String::new()), None));
                 }
@@ -986,8 +1142,14 @@ impl FsLicense {
         code: &str,
     ) -> Result<(LicenseView, Option<String>, Option<String>), LicenseError> {
         let r: CragResult<(LicenseView, Option<String>, Option<String>)> = (|| {
+            if self.native_unlicensed(vm) {
+                return Err(LicenseError::with_status("license_unconfigured", 409).into());
+            }
             let trimmed = crate::host_id::js_trim(code).to_string();
             let now = self.env.now_s();
+            if trimmed.starts_with("CRAGU1.") && self.native_darwin(vm) {
+                return Err(LicenseError::invalid().into());
+            }
             if trimmed.starts_with("CRAGU1.") {
                 let d = self.trust.download_authority()?;
                 let lic = token::verify_universal(&trimmed, &d.public_key, &d.key_id, now)?;
@@ -1591,4 +1753,160 @@ impl PackageTrust for FixedTrust {
 #[allow(dead_code)]
 fn _vm_ok(id: &str) -> bool {
     is_valid_vm_id(id)
+}
+
+#[cfg(test)]
+mod native_darwin_tests {
+    use super::*;
+
+    fn license(root: &Path, platform: &'static str) -> FsLicense {
+        license_with(root, platform, false)
+    }
+
+    fn license_with(root: &Path, platform: &'static str, unlicensed: bool) -> FsLicense {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+        FsLicense::new(
+            FsLicenseConfig {
+                project_root: root.to_path_buf(),
+                run_root: None,
+                kin_data_dir: None,
+                owner: Arc::new(default_slot_owner),
+                list_vms: Arc::new(Vec::new),
+                device_activation_url: DEVICE_ACTIVATION_URL.into(),
+                node_platform: Some(Arc::new(move |_: &str| platform.to_string())),
+                native_darwin_unlicensed: unlicensed,
+            },
+            HostEnv::harness("native-darwin", Arc::new(crate::env::SystemClock)),
+            Arc::new(FixedTrust {
+                authority: PackageAuthority {
+                    public_key: key,
+                    key_id: "a".repeat(64),
+                    issuer_id: "b".repeat(64),
+                },
+                manifest: None,
+            }),
+            Arc::new(crate::fetch::NodeFetch),
+        )
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = base.join(format!("vm2-crag-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mac_node_slot_binds_l1_to_the_platform_uuid() {
+        let root = scratch("native");
+        let lic = license(&root, "darwin");
+        let vm = json!({ "id": "vm-7", "node_id": "mac", "dataplane": "crag" });
+        assert!(lic.native_darwin(&vm));
+        assert!(!lic.native_darwin(
+            &json!({ "id": "vm-7", "node_id": "mac", "runtime": { "type": "kvm" } })
+        ));
+        assert!(!lic.native_darwin(&json!({ "id": "vm-7" })));
+
+        // No UUID recorded yet: no machine code, nothing created.
+        let (view, code, _) = lic.get_crag_license(&vm, false, true);
+        assert_eq!(view.code(), Some("license_required"));
+        assert_eq!(code.as_deref(), Some(""));
+
+        let uuid = "6016F2BF-9F32-54D5-AD7E-329F10AF4C30";
+        assert!(lic.store_native_platform_uuid("vm-7", uuid).unwrap());
+        assert!(!lic.store_native_platform_uuid("vm-7", uuid).unwrap());
+        assert!(lic.store_native_platform_uuid("vm-7", "../x").is_err());
+
+        let (view, code, key) = lic.get_crag_license(&vm, true, true);
+        assert_eq!(view.code(), Some("license_required"));
+        assert!(code.as_deref().is_some_and(|c| c.starts_with("CRAGM1.")));
+        assert_eq!(key.as_deref(), Some("a".repeat(64).as_str()));
+
+        let files = lic.native_license_files(&vm).unwrap();
+        assert_eq!(files.len(), 1);
+        let device: Value = serde_json::from_str(&files[0].1).unwrap();
+        assert_eq!(device["machine_id_hash"], json!(sha_hex(uuid.as_bytes())));
+        assert_eq!(device["vm_id"], json!("vm-7"));
+
+        // An installation grant never applies to a Mac node slot.
+        let err = lic.activate_license(&vm, "CRAGU1.x.y").unwrap_err();
+        assert_eq!(err.code, "license_invalid");
+
+        // Another Mac under the same slot id no longer matches the device record.
+        lic.store_native_platform_uuid("vm-7", "00000000-0000-0000-0000-000000000001")
+            .unwrap();
+        let (view, _, _) = lic.get_crag_license(&vm, false, true);
+        assert_eq!(view.code(), Some("license_binding_mismatch"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unlicensed_mac_slot_needs_no_l1() {
+        let root = scratch("unlicensed");
+        let lic = license_with(&root, "darwin", true);
+        let vm = json!({ "id": "vm-9", "node_id": "mac", "dataplane": "crag" });
+        assert!(lic.native_unlicensed(&vm));
+
+        let (view, code, key) = lic.get_crag_license(&vm, true, true);
+        assert!(view.valid());
+        assert_eq!(view.0["status"], json!("disabled"));
+        assert_eq!(view.scope(), Some("device"));
+        assert_eq!(code.as_deref(), Some(""));
+        assert_eq!(key, None);
+        assert_eq!(lic.check_license(&vm, "crag", true)["ok"], json!(true));
+        assert!(lic.get_license(&vm, true).valid());
+
+        // Nothing to publish, and nothing was created on the control plane.
+        lic.store_native_platform_uuid("vm-9", "6016F2BF-9F32-54D5-AD7E-329F10AF4C30")
+            .unwrap();
+        assert!(lic.native_license_files(&vm).unwrap().is_empty());
+        assert!(!root.join("vms/vm-9/run/crag-license").exists());
+
+        let err = lic.activate_license(&vm, "CRAGL1.x.y").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.status),
+            ("license_unconfigured", 409)
+        );
+
+        // The switch only covers macOS node slots.
+        let local = json!({ "id": "vm-10", "dataplane": "crag" });
+        assert!(!lic.native_unlicensed(&local));
+        assert!(!lic.get_crag_license(&local, false, true).0.valid());
+        let linux = license_with(&root, "linux", true);
+        let node = json!({ "id": "vm-11", "node_id": "box" });
+        assert!(!linux.native_unlicensed(&node));
+        assert!(!linux.get_crag_license(&node, false, true).0.valid());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn darwin_license_switch_parses_explicit_off_only() {
+        for v in ["off", "OFF", " 0 ", "false", "no"] {
+            assert!(darwin_license_disabled(Some(v)), "{v}");
+        }
+        for v in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("1"),
+            Some("true"),
+            Some("of"),
+        ] {
+            assert!(!darwin_license_disabled(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn linux_node_slot_keeps_its_rules() {
+        let root = scratch("linux");
+        let lic = license(&root, "linux");
+        let vm = json!({ "id": "vm-8", "node_id": "box" });
+        assert!(!lic.native_darwin(&vm));
+        let (view, code, _) = lic.get_crag_license(&vm, true, true);
+        assert_eq!(view.code(), Some("license_required"));
+        assert_eq!(code.as_deref(), Some(""));
+        assert!(lic.device_context(&vm, true, false).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

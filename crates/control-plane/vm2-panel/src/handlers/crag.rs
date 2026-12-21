@@ -415,23 +415,28 @@ async fn slot_license_inner(
             &fail_body("vm_not_found", "vm not found"),
         );
     };
-    let codex = is_codex(&vm);
-    if codex || deps.slots.is_native_node(&vm) {
+    if is_codex(&vm) {
         return json(
             StatusCode::BAD_REQUEST,
-            &fail_body(
-                "crag_v2_unsupported_placement",
-                if codex {
-                    "请选择 Claude 虚拟机"
-                } else {
-                    "CRAG v2 不支持 macOS 原生节点"
-                },
-            ),
+            &fail_body("crag_v2_unsupported_placement", "请选择 Claude 虚拟机"),
         );
     }
-    let device_unsupported = truthy(vm.get("node_id")) || is_kvm(&vm);
+    let native = deps.slots.is_native_node(&vm);
+    let device_unsupported = (truthy(vm.get("node_id")) || is_kvm(&vm)) && !native;
+    let disabled = native && licenses.native_license_disabled(&vm);
     if meta.method == "GET" {
-        return json(StatusCode::OK, &ok(licenses.get(&vm, true, true)));
+        // The machine code of a macOS slot is derived from its node's IOPlatformUUID, so it can
+        // only be shown once the node has answered at least once.
+        let node_error = if native && !disabled {
+            licenses.refresh_native_platform(&vm).await.err()
+        } else {
+            None
+        };
+        let mut v = licenses.get(&vm, true, true);
+        if let (Some(e), Some(o)) = (node_error, v.as_object_mut()) {
+            o.insert("node_error".into(), Value::String(e));
+        }
+        return json(StatusCode::OK, &ok(v));
     }
     // `readBody` throws inside the route's try: its coded error (400 `invalid_json`, 413
     // `body_too_large`) goes through the same catch as an activation failure.
@@ -453,6 +458,24 @@ async fn slot_license_inner(
         .map(|s| crate::jscompat_local::js_trim(s).to_owned())
         .unwrap_or_default();
     let online = registration_code.starts_with("CRAGR1.");
+    if disabled {
+        return json(
+            StatusCode::CONFLICT,
+            &fail_body(
+                "crag_license_disabled",
+                "macOS 槽已关闭 CRAG 授权（KIN_DARWIN_CRAG_LICENSE=off），不需要注册码",
+            ),
+        );
+    }
+    if native && (online || registration_code.starts_with("CRAGU1.")) {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &fail_body(
+                "crag_v2_unsupported_placement",
+                "macOS 原生槽只支持 CRAGL1 离线授权码",
+            ),
+        );
+    }
     if device_unsupported && !online && !registration_code.starts_with("CRAGU1.") {
         return json(
             StatusCode::BAD_REQUEST,
@@ -472,6 +495,11 @@ async fn slot_license_inner(
             StatusCode::FORBIDDEN,
             &fail_body("license_redeem_origin", "Same origin required."),
         );
+    }
+    if native {
+        // An L1 code is checked against the machine code of the stored IOPlatformUUID; refresh
+        // it in case no GET has read it yet. An unreachable node keeps the stored value.
+        let _ = licenses.refresh_native_platform(&vm).await;
     }
     let activated: Result<Value, LicenseFailure> = async {
         if online {
@@ -506,6 +534,14 @@ async fn slot_license_inner(
                 == Some("kernel");
             if kernel_scope {
                 licenses.distribute_universal().await;
+            }
+            let mut v = v;
+            if native {
+                if let Err(e) = licenses.publish_native_license(&vm).await {
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("node_error".into(), Value::String(e));
+                    }
+                }
             }
             json(StatusCode::OK, &ok(v))
         }

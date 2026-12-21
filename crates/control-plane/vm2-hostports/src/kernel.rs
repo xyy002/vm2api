@@ -287,6 +287,21 @@ pub trait KernelHooks: Send + Sync {
         Box::pin(async { Vec::new() })
     }
     fn now_ms(&self) -> i64;
+    /// A macOS native node slot: launchd owns its kernel, so a launch only kicks the job.
+    fn is_native(&self, vm: &Value) -> bool {
+        let _ = vm;
+        false
+    }
+    /// Kick a native slot's kernel job (`restart` bounces a running one). `None` = not a
+    /// native slot.
+    fn kick_native<'a>(
+        &'a self,
+        vm: &'a Value,
+        restart: bool,
+    ) -> crate::BoxFut<'a, Option<Result<(), String>>> {
+        let _ = (vm, restart);
+        Box::pin(async { None })
+    }
 }
 
 struct Start {
@@ -631,6 +646,19 @@ impl KernelSupervisor {
             .unwrap_or(Value::Null)
     }
 
+    /// The boot has just bootstrapped a native job, so a kernel that is not ready yet is usually
+    /// still booting: bouncing it would only add launchd's 10 s respawn throttle. A slot-count
+    /// mismatch read off a kernel that is not ready is not trustworthy either (no live capacity),
+    /// so only a ready kernel is bounced for it.
+    async fn native_kick(&self, vm: &Value, o: &LaunchOpts) -> Option<Result<(), String>> {
+        if !self.hooks.is_native(vm) {
+            return None;
+        }
+        let restart = o.force
+            || (o.slot_mismatch && reachable(&self.health(vm, Self::probe_ms(vm, 400)).await));
+        self.hooks.kick_native(vm, restart).await
+    }
+
     async fn launch(&self, vm: &Value, o: &LaunchOpts, cancelled: &AtomicBool) -> KernelResult {
         let (timeout_ms, allow_missing) = (o.timeout_ms, o.allow_missing_credential);
         let js = from_serde(vm);
@@ -655,6 +683,17 @@ impl KernelSupervisor {
         }
         if let Err(e) = self.hooks.sync_run(vm).await {
             return fail("slot_sync_failed", Some(e));
+        }
+        if let Some(kicked) = self.native_kick(vm, o).await {
+            if cancelled.load(Ordering::SeqCst) {
+                return fail("start_cancelled", None);
+            }
+            if let Err(e) = kicked {
+                return fail("native_kickstart_failed", Some(e));
+            }
+            return self
+                .wait_health(vm, timeout_ms, allow_missing, cancelled, None)
+                .await;
         }
         let container = slot_exec_container(&js);
         if container.is_empty() {

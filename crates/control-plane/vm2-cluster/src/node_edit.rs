@@ -289,8 +289,8 @@ pub fn verify_runtime_container(
     Ok(())
 }
 
-/// `verifyNodeRuntimes(client, host, vms, previousHost)` (Linux nodes; macOS nodes are not
-/// supported, S10-05). `inspect` = `inspectContainerOrNull` on the candidate connection.
+/// `verifyNodeRuntimes(client, host, vms, previousHost)` (container runtimes only; macOS slots
+/// carry no container and are skipped, S10-05). `inspect` = `inspectContainerOrNull` on the candidate connection.
 pub async fn verify_node_runtimes<F, Fut>(
     s: &dyn SshSession,
     host: &NodeHost,

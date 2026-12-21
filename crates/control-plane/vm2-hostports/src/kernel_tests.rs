@@ -3379,3 +3379,202 @@ async fn spec_51_custom_kvm_mode_identification() {
     assert_eq!(res["ok"], true, "{res}");
     assert!(agent.connections.load(AtomicOrd::SeqCst) >= 2);
 }
+
+// ===========================================================================
+// macOS native node slots: launchd owns the kernel
+// ===========================================================================
+
+#[derive(Default)]
+struct NativeHooks {
+    kicks: StdMutex<Vec<bool>>,
+}
+
+impl KernelHooks for NativeHooks {
+    fn sync_run<'a>(&'a self, _vm: &'a Value) -> crate::BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn publish_kvm_license<'a>(
+        &'a self,
+        _vm: &'a Value,
+    ) -> crate::BoxFut<'a, Result<bool, (String, String, bool)>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn clear_kvm_subscription<'a>(
+        &'a self,
+        _vm: &'a Value,
+    ) -> crate::BoxFut<'a, Result<(), (String, String)>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn check_license(&self, _vm: &Value, _dataplane: &str) -> Value {
+        json!({ "ok": true, "license": { "type": "crag" } })
+    }
+
+    fn kernel_cpu_script(&self) -> Option<String> {
+        None
+    }
+
+    fn apparmor_script(&self) -> Option<String> {
+        None
+    }
+
+    fn now_ms(&self) -> i64 {
+        0
+    }
+
+    fn is_native(&self, _vm: &Value) -> bool {
+        true
+    }
+
+    fn kick_native<'a>(
+        &'a self,
+        _vm: &'a Value,
+        restart: bool,
+    ) -> crate::BoxFut<'a, Option<Result<(), String>>> {
+        self.kicks.lock().unwrap().push(restart);
+        Box::pin(async { Some(Ok(())) })
+    }
+}
+
+#[tokio::test]
+async fn native_node_slot_kicks_launchd_instead_of_docker() {
+    let tmp = TempDirGuard::new("native");
+    let vm_id = "vm-native";
+    let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
+    let _health = start_ready_health(&sock);
+    let docker = start_mock_docker(&tmp.path().join("docker.sock"), |cmd, _| {
+        panic!("a native slot must not run docker exec: {cmd:?}");
+    });
+    let hooks = Arc::new(NativeHooks::default());
+    let sup = KernelSupervisor::new(
+        tmp.path().to_path_buf(),
+        SlotEnv::default(),
+        docker.docker_hosts(),
+        hooks.clone(),
+    );
+    let vm = json!({
+        "id": vm_id,
+        "node_id": "node-mac",
+        "runtime": {
+            "type": "docker",
+            "container": format!("kin-{vm_id}"),
+            "worker_run_dir": run_dir,
+            "kernel_socket": sock,
+        }
+    });
+    let res = sup.restart(&vm, 2000, false).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["reason"], "started_in_vm");
+    let opts = LaunchOpts {
+        timeout_ms: 2000,
+        ..Default::default()
+    };
+    let res = sup.start(&vm, &opts).await;
+    assert_eq!(res["ok"], true, "{res}");
+    let booting = LaunchOpts {
+        wedged: true,
+        ..opts
+    };
+    assert_eq!(sup.start(&vm, &booting).await["ok"], true);
+    let resized = LaunchOpts {
+        slot_mismatch: true,
+        ..booting
+    };
+    assert_eq!(sup.start(&vm, &resized).await["ok"], true);
+    assert_eq!(*hooks.kicks.lock().unwrap(), vec![true, false, false, true]);
+    assert!(docker.exec_calls.lock().unwrap().is_empty());
+    assert_eq!(docker.restart_calls.load(AtomicOrd::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn native_node_slot_kick_failure_fails_the_start() {
+    struct Failing;
+    impl KernelHooks for Failing {
+        fn sync_run<'a>(&'a self, _vm: &'a Value) -> crate::BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn publish_kvm_license<'a>(
+            &'a self,
+            _vm: &'a Value,
+        ) -> crate::BoxFut<'a, Result<bool, (String, String, bool)>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn clear_kvm_subscription<'a>(
+            &'a self,
+            _vm: &'a Value,
+        ) -> crate::BoxFut<'a, Result<(), (String, String)>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn check_license(&self, _vm: &Value, _dataplane: &str) -> Value {
+            json!({ "ok": true })
+        }
+        fn kernel_cpu_script(&self) -> Option<String> {
+            None
+        }
+        fn apparmor_script(&self) -> Option<String> {
+            None
+        }
+        fn now_ms(&self) -> i64 {
+            0
+        }
+        fn is_native(&self, _vm: &Value) -> bool {
+            true
+        }
+        fn kick_native<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _restart: bool,
+        ) -> crate::BoxFut<'a, Option<Result<(), String>>> {
+            Box::pin(async { Some(Err("native_slot_not_loaded: not loaded".into())) })
+        }
+    }
+    let tmp = TempDirGuard::new("native-fail");
+    let vm_id = "vm-native-fail";
+    let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
+    let sup = KernelSupervisor::new(
+        tmp.path().to_path_buf(),
+        SlotEnv::default(),
+        dummy_docker_hosts(tmp.path()),
+        Arc::new(Failing),
+    );
+    let vm = json!({
+        "id": vm_id,
+        "node_id": "node-mac",
+        "runtime": { "type": "docker", "container": "kin-x",
+                     "worker_run_dir": run_dir, "kernel_socket": sock }
+    });
+    let res = sup.restart(&vm, 500, false).await;
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["reason"], "native_kickstart_failed");
+    assert_eq!(res["error"], "native_slot_not_loaded: not loaded");
+}
+
+#[tokio::test]
+async fn native_node_slot_not_ready_is_not_bounced_for_a_slot_mismatch() {
+    let tmp = TempDirGuard::new("native-boot");
+    let vm_id = "vm-native-boot";
+    let (run_dir, _home, sock) = setup_slot_dirs(tmp.path(), vm_id);
+    let hooks = Arc::new(NativeHooks::default());
+    let sup = KernelSupervisor::new(
+        tmp.path().to_path_buf(),
+        SlotEnv::default(),
+        dummy_docker_hosts(tmp.path()),
+        hooks.clone(),
+    );
+    let vm = json!({
+        "id": vm_id,
+        "node_id": "node-mac",
+        "runtime": { "type": "docker", "container": "kin-x",
+                     "worker_run_dir": run_dir, "kernel_socket": sock }
+    });
+    let opts = LaunchOpts {
+        timeout_ms: 300,
+        slot_mismatch: true,
+        ..Default::default()
+    };
+    let res = sup.start(&vm, &opts).await;
+    assert_eq!(res["ok"], false);
+    assert_eq!(*hooks.kicks.lock().unwrap(), vec![false]);
+}

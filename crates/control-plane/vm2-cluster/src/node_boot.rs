@@ -55,7 +55,7 @@ fn eng(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
 }
 
-fn js_s(vm: &JsValue, k: &str) -> String {
+pub(crate) fn js_s(vm: &JsValue, k: &str) -> String {
     vm.get(k)
         .filter(|v| v.truthy())
         .map(JsValue::to_js_string)
@@ -165,6 +165,26 @@ pub trait NodeBootEnv: Send + Sync {
     }
     /// `Date.now()`.
     fn now_ms(&self) -> i64;
+    /// Write run/ for a CRAG slot on a macOS node: kernel.json names the node-side paths and the
+    /// darwin payload (vm2-slot `HostShape::darwin`); `Err` = the write failed.
+    fn write_native_worker_files(
+        &self,
+        vm: &JsValue,
+        paths: &vm2_slot::kernel_config::DarwinCragPaths,
+    ) -> Result<(), String> {
+        let _ = (vm, paths);
+        Err("macOS 原生槽位未接线".into())
+    }
+    /// Record the `IOPlatformUUID` of the Mac running `vm` and return the slot's L1 files
+    /// (`device.json`, `registration.code`) for the node's `run/crag-license`.
+    fn native_crag_license(
+        &self,
+        vm: &JsValue,
+        platform_uuid: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let _ = (vm, platform_uuid);
+        Ok(Vec::new())
+    }
     /// `routing.vm.allow_tcg`.
     fn allow_tcg(&self) -> bool {
         false
@@ -182,6 +202,24 @@ pub fn node_host_shape() -> vm2_slot::kernel_config::HostShape {
             concat!("/opt", "/kin-live", "/cli-node").to_string(),
             concat!("/opt", "/kin-live", "/cc-node").to_string(),
         )),
+        darwin: None,
+    }
+}
+
+/// The host shape of a CRAG slot that launchd runs on a macOS node: no container, no
+/// telemetry, the kernel.json names node-side paths and the darwin payload.
+pub fn darwin_node_host_shape(
+    paths: &vm2_slot::kernel_config::DarwinCragPaths,
+) -> vm2_slot::kernel_config::HostShape {
+    vm2_slot::kernel_config::HostShape {
+        native: true,
+        baked_kernel: true,
+        node_paths: Some(vm2_slot::runfiles::NodePaths {
+            run: paths.run.clone(),
+            claude: paths.claude.clone(),
+        }),
+        bins: None,
+        darwin: Some(paths.clone()),
     }
 }
 
@@ -318,7 +356,7 @@ pub struct BootResult {
 }
 
 impl BootResult {
-    fn fail(code: &str, error: impl Into<String>) -> Self {
+    pub(crate) fn fail(code: &str, error: impl Into<String>) -> Self {
         Self {
             ok: false,
             action: String::new(),
@@ -327,7 +365,7 @@ impl BootResult {
             runtime: None,
         }
     }
-    fn from_err(e: &ClusterError) -> Self {
+    pub(crate) fn from_err(e: &ClusterError) -> Self {
         Self::fail(&e.code, e.message.clone())
     }
     pub fn to_json(&self) -> Value {
@@ -752,6 +790,9 @@ pub async fn push_slot_files(
     vm: &JsValue,
     sets: &[&str],
 ) -> ClusterResult<Vec<String>> {
+    if bs.host().platform == "darwin" {
+        return crate::native_slot::push_native_slot_files(bs, st, env, vm, sets).await;
+    }
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
@@ -891,7 +932,7 @@ async fn publish_subscription(
     .await
 }
 
-fn stamped_vm(vm: &JsValue) -> JsValue {
+pub(crate) fn stamped_vm(vm: &JsValue) -> JsValue {
     let mut v = vm.clone();
     if let JsValue::Object(o) = &mut v {
         let kernel = match o.get("kernel") {

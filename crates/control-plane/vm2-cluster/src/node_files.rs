@@ -324,7 +324,7 @@ pub fn slot_bin_cache_store_script(cache: &str, sha256: &str, source: &str) -> S
     .join("\n")
 }
 
-fn write_timeout(size: u64) -> Duration {
+pub(crate) fn write_timeout(size: u64) -> Duration {
     if size > 32 * 1024 * 1024 {
         Duration::from_millis(15 * 60 * 1000)
     } else {
@@ -753,12 +753,26 @@ pub const WIPE_CREDENTIAL_PATHS: &[(&str, &str)] = &[
     ("telemetry_upload_log", "run/telemetry-upload.log"),
 ];
 
+/// What a macOS native slot adds to [`WIPE_CREDENTIAL_PATHS`]: its CRAG kernel works in
+/// `cli-home` (no `run/work` mount), so the sessions live there.
+pub const NATIVE_WIPE_CREDENTIAL_PATHS: &[(&str, &str)] =
+    &[("crag_sessions", "cli-home/.crag-sessions")];
+
 /// Genuinely remove credential, Claude profile, and session/telemetry state files on a remote
 /// cluster node for a slot (never a log-only stub). Returns the list of target labels that
 /// existed and were removed.
 pub async fn wipe_slot_credentials(
     s: &dyn SshSession,
     remote_slot_dir: &str,
+) -> ClusterResult<Vec<String>> {
+    wipe_slot_paths(s, remote_slot_dir, WIPE_CREDENTIAL_PATHS).await
+}
+
+/// [`wipe_slot_credentials`] over an explicit `(label, relative path)` list.
+pub async fn wipe_slot_paths(
+    s: &dyn SshSession,
+    remote_slot_dir: &str,
+    paths: &[(&str, &str)],
 ) -> ClusterResult<Vec<String>> {
     let dir = remote_slot_dir.trim_end_matches('/');
     if dir.is_empty() || !dir.starts_with('/') || dir.split('/').any(|c| c == "..") {
@@ -768,9 +782,9 @@ pub async fn wipe_slot_credentials(
             format!("非法的远端槽位目录：{remote_slot_dir}"),
         ));
     }
-    let mut lines = Vec::with_capacity(WIPE_CREDENTIAL_PATHS.len() + 1);
+    let mut lines = Vec::with_capacity(paths.len() + 1);
     lines.push("set -e".to_string());
-    for (label, rel) in WIPE_CREDENTIAL_PATHS {
+    for (label, rel) in paths {
         let target = shell_quote(&format!("{dir}/{rel}"));
         let lbl = shell_quote(label);
         lines.push(format!(

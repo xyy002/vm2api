@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -127,6 +128,11 @@ const ATTR_EXTENDED: u32 = 0x8000_0000;
 /// `OPEN_MODE` of `'wx'`: TRUNC | CREAT | WRITE | EXCL.
 pub const OPEN_WX: u32 = 0x10 | 0x08 | 0x02 | 0x20;
 
+/// How long opening the subsystem and the `INIT`/`VERSION` exchange may each take. A node whose
+/// sshd accepts the channel but never answers (wedged sftp-server, stalled link) would otherwise
+/// hold the session's SFTP slot, and every upload queued behind it, forever.
+pub const SFTP_START_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Largest packet accepted from the server (OpenSSH sends ≤ 256 KiB).
 const MAX_PACKET: usize = 1 << 20;
 
@@ -226,22 +232,33 @@ async fn read_packet(r: &mut ReadHalf<BoxIo>) -> std::io::Result<Vec<u8>> {
 }
 
 impl SftpClient {
-    /// Run the `INIT`/`VERSION` exchange on a fresh subsystem stream.
+    /// Run the `INIT`/`VERSION` exchange on a fresh subsystem stream, within
+    /// [`SFTP_START_TIMEOUT`].
     pub async fn start(io: BoxIo) -> Result<Self, SshError> {
+        Self::start_within(io, SFTP_START_TIMEOUT).await
+    }
+
+    pub(crate) async fn start_within(io: BoxIo, limit: Duration) -> Result<Self, SshError> {
         let (mut r, mut w) = tokio::io::split(io);
-        let mut init = Vec::new();
-        put_u32(&mut init, 5);
-        init.push(FXP_INIT);
-        put_u32(&mut init, 3);
-        w.write_all(&init)
+        let handshake = async {
+            let mut init = Vec::new();
+            put_u32(&mut init, 5);
+            init.push(FXP_INIT);
+            put_u32(&mut init, 3);
+            w.write_all(&init)
+                .await
+                .map_err(|e| SshError::new(format!("SFTP init: {e}")))?;
+            let p = read_packet(&mut r)
+                .await
+                .map_err(|e| SshError::new(format!("SFTP init: {e}")))?;
+            if p.first() != Some(&FXP_VERSION) {
+                return Err(SshError::new("SFTP init: unexpected reply"));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(limit, handshake)
             .await
-            .map_err(|e| SshError::new(format!("SFTP init: {e}")))?;
-        let p = read_packet(&mut r)
-            .await
-            .map_err(|e| SshError::new(format!("SFTP init: {e}")))?;
-        if p.first() != Some(&FXP_VERSION) {
-            return Err(SshError::new("SFTP init: unexpected reply"));
-        }
+            .map_err(|_| SshError::new("SFTP init: timed out"))??;
         let waiters: Waiters = Arc::new(Mutex::new(Some(HashMap::new())));
         let wt = waiters.clone();
         let reader = tokio::spawn(async move {
@@ -452,5 +469,42 @@ impl Sftp for SftpClient {
 
     fn is_closed(&self) -> bool {
         self.waiters.lock().is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_gives_up_on_a_silent_server() {
+        // The peer keeps the stream open but never answers INIT.
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let err = SftpClient::start_within(Box::new(ours), Duration::from_millis(50))
+            .await
+            .err()
+            .expect("silent server must time out");
+        assert_eq!(err.message, "SFTP init: timed out");
+    }
+
+    #[tokio::test]
+    async fn start_accepts_a_version_reply() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut init = [0u8; 9];
+            theirs.read_exact(&mut init).await.unwrap();
+            assert_eq!(init[4], FXP_INIT);
+            let mut reply = Vec::new();
+            put_u32(&mut reply, 5);
+            reply.push(FXP_VERSION);
+            put_u32(&mut reply, 3);
+            theirs.write_all(&reply).await.unwrap();
+            theirs
+        });
+        let client = SftpClient::start_within(Box::new(ours), Duration::from_secs(5))
+            .await
+            .expect("version reply accepted");
+        assert!(!client.is_closed());
+        drop(server.await.unwrap());
     }
 }
