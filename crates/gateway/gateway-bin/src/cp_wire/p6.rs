@@ -445,6 +445,18 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
 
         match proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pid) => {
+                if mac_native && vm2_slot::naming::is_local_egress_id(pid) {
+                    let nid = node_id.as_deref().unwrap_or_default();
+                    if self
+                        .slots
+                        .cluster
+                        .node_egress_lock(nid)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return Err("node_egress_locked".to_owned());
+                    }
+                }
                 let (bound_id, bound_row, pool_config) = {
                     let mut ctl = self.proxies.ctl.lock().await;
                     let out = ctl

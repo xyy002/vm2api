@@ -200,6 +200,14 @@ export function MachineTable({
                     {m.name}
                   </span>
                   <MachineChip role={m.role} />
+                  {m.remote?.egress_lock ? (
+                    <span
+                      className='inline-flex shrink-0 items-center rounded-[5px] border border-amber-500/50 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-amber-600 dark:text-amber-400'
+                      title='整机出网锁已开启：只放行槽位上游代理'
+                    >
+                      出网锁
+                    </span>
+                  ) : null}
                 </div>
                 <div className='field-host mt-0.5 truncate text-[11px] text-muted-foreground'>
                   {m.address}

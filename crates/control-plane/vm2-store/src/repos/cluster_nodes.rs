@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const PUBLIC_COLUMNS: &str = "id, label, host, port, username, auth_type, host_key_alg, host_key_sha256, jump_node_id, created_at, updated_at";
+const PUBLIC_COLUMNS: &str = "id, label, host, port, username, auth_type, host_key_alg, host_key_sha256, jump_node_id, egress_lock, created_at, updated_at";
 const CREATOR_COLUMNS: &str = "created_by_user_id, created_by_username, created_by_source";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -330,6 +330,33 @@ impl ClusterNodesRepo {
                     "UPDATE cluster_nodes SET label = $1, updated_at = $2 WHERE id = $3 AND updated_at = $4 RETURNING {PUBLIC_COLUMNS}"
                 ),
                 &[&label, &now, &id, &expected_updated_at],
+            )
+            .await?;
+        let changed = row.is_some();
+        Ok(committed_if(
+            row.map(|r| row_json(&r)),
+            changed,
+            &["cluster_nodes"],
+        ))
+    }
+
+    /// `egress_lock` of a macOS node, optimistic like the other edits.
+    pub async fn set_egress_lock(
+        &self,
+        id: &str,
+        enabled: bool,
+        expected_updated_at: &str,
+    ) -> Result<Committed<Option<Map<String, Value>>>> {
+        let Some(now) = self.next_updated_at(expected_updated_at) else {
+            return Ok(Committed::new(None, super::Invalidation::none()));
+        };
+        let c = self.store.db().write().await?;
+        let row = c
+            .query_opt(
+                &format!(
+                    "UPDATE cluster_nodes SET egress_lock = $1, updated_at = $2 WHERE id = $3 AND updated_at = $4 RETURNING {PUBLIC_COLUMNS}"
+                ),
+                &[&enabled, &now, &id, &expected_updated_at],
             )
             .await?;
         let changed = row.is_some();

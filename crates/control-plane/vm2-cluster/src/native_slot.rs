@@ -21,7 +21,9 @@
 //! A slot bound to a SOCKS5 / HTTP exit gets a second job, `kin-proxy` listening on a loopback
 //! port (explicit HTTP CONNECT) that forwards to the exit. kernel.json names that port with
 //! `proxy_required`, and CRAG puts every Claude process under a Seatbelt profile that allows no
-//! outbound connection except that port and the slot's Unix sockets.
+//! outbound connection except that port and the slot's Unix sockets. The forwarder dials the
+//! exit by an IP the control plane resolved; on a node with the whole-Mac egress lock
+//! ([`crate::egress_lock`]) pf allows only those addresses.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -1198,6 +1200,23 @@ async fn configure(
         .map_err(e)?;
     let upstream =
         native_upstream(vm, &payload, env.ipv6_enabled()).map_err(|(code, msg)| fail(code, msg))?;
+    let locked = mgr.node_egress_lock(&bs.ns.node_id).await.map_err(e)?;
+    if locked {
+        if upstream.is_none() {
+            return Err(from_err(&crate::egress_lock::locked_local_exit()));
+        }
+        crate::egress_lock::assert_root_or_sudo(host).map_err(e)?;
+    }
+    // The forwarder dials the proxy by IP: a locked Mac has no DNS, and pf allows addresses.
+    let upstream = match upstream {
+        Some((proxy_id, url)) => Some((
+            proxy_id,
+            crate::egress_lock::resolve_proxy_url(&url, env.ipv6_enabled())
+                .await
+                .map_err(e)?,
+        )),
+        None => None,
+    };
     ensure_native_payload(s, bs.rng, &host.root, &payload)
         .await
         .map_err(e)?;
@@ -1279,6 +1298,11 @@ async fn configure(
         }
         _ => None,
     };
+    if locked {
+        crate::egress_lock::sync_allowlist(s, host, &bs.ns.node_id)
+            .await
+            .map_err(e)?;
+    }
     Ok(Configured {
         p,
         digest: payload.digest,
@@ -1535,6 +1559,12 @@ pub async fn destroy_native_slot(mgr: &Arc<ClusterManager>, node: &str, vm: &JsV
         bootout(s, &domain, &proxy_label(&id)).await?;
         crate::remote_slot::remove_remote_slot_dir(&ns, &id).await?;
         mgr.drop_slot_relays(&id);
+        if mgr.node_egress_lock(node).await.unwrap_or(false) {
+            // A stale address left allowed is harmless next to a failed delete.
+            if let Err(err) = crate::egress_lock::sync_allowlist(s, &ns.host, node).await {
+                tracing::warn!(node, vm = %id, error = %err.message, "[egress-lock] allowlist not refreshed after slot delete");
+            }
+        }
         Ok(json!({"ok": true, "action": if was.state == "missing" { "absent" } else { "removed" }, "teardownConfirmed": true}))
     }
     .await;

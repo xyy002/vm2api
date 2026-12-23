@@ -660,7 +660,7 @@ impl ClusterManager {
         Ok(Some(forward_out(&*conn.session, host, port).await?))
     }
 
-    async fn target_for(&self, id: &str) -> ClusterResult<ConnectTarget> {
+    pub(crate) async fn target_for(&self, id: &str) -> ClusterResult<ConnectTarget> {
         let node = self.repo.get(id).await?;
         let secrets = self.repo.secrets(id).await?;
         let (Some(node), Some(secrets)) = (node, secrets) else {
@@ -682,6 +682,20 @@ impl ClusterManager {
 
     pub fn link(&self, id: &str) -> Option<Arc<SshLink>> {
         self.links.lock().get(id).cloned()
+    }
+
+    /// The slot records placed on the node (`ManagerHooks::vm_records_on_node`).
+    pub fn vm_records_on_node(&self, id: &str) -> Vec<Value> {
+        self.hooks.vm_records_on_node(id)
+    }
+
+    pub(crate) fn notify_nodes_changed(&self) {
+        self.hooks.nodes_changed();
+    }
+
+    /// The node's whole-Mac egress lock is on (stored flag; `false` when unknown).
+    pub async fn node_egress_lock(&self, id: &str) -> ClusterResult<bool> {
+        Ok(self.repo.get(id).await?.is_some_and(|n| n.egress_lock()))
     }
 
     /// `client(id)`: the ready connection or 409 `node_not_ready`.
@@ -1877,6 +1891,10 @@ impl ClusterManager {
     /// `update(id, input)`: optimistic save, then the verified candidate connection replaces
     /// the link's connection in place (relay closures keep the same link object).
     pub async fn update(&self, id: &str, input: &Value) -> ClusterResult<NodeRecord> {
+        if let Some(lock) = crate::egress_lock::egress_lock_patch(input) {
+            let (enabled, expected) = lock?;
+            return crate::egress_lock::set_node_egress_lock(self, id, enabled, &expected).await;
+        }
         let edit = self.prepare_edit(id, input).await?;
         let candidate = if edit.connection {
             Some(self.probe_edit(&edit).await?)

@@ -609,7 +609,9 @@ async fn node_update(
     let v = try_cluster!(c.api.update(&id, &b).await);
     c.cache.invalidate_node(&id);
     // cluster-manager.mjs:878: an adopted connection edit revokes the node's unused shell tickets.
-    if !vm2_cluster::node_edit::is_label_only(&b) {
+    if !vm2_cluster::node_edit::is_label_only(&b)
+        && !vm2_cluster::egress_lock::is_egress_lock_patch(&b)
+    {
         state
             .tickets
             .revoke_target(crate::ws::WsKind::ClusterShell, &id);

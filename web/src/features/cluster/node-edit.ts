@@ -87,6 +87,17 @@ export function connectionNodePatch(
   return patch
 }
 
+export function egressLockPatch(
+  node: ClusterApiNode,
+  enabled: boolean
+): ClusterNodePatch {
+  if (node.platform !== 'darwin')
+    throw new Error('只有 macOS 节点支持整机出网锁')
+  if ((node.egress_lock === true) === enabled)
+    throw new Error(enabled ? '出网锁已开启' : '出网锁未开启')
+  return { expected_updated_at: node.updated_at, egress_lock: enabled }
+}
+
 /** A field edit, cancellation or unmount invalidates every older async result. */
 export class NodeEditRequests {
   private revision = 0

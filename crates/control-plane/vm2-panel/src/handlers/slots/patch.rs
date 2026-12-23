@@ -1502,6 +1502,12 @@ async fn apply_afo(
         if !same {
             if let Some(r) = rt {
                 if let Err(e) = r.rebind_exit(id, p.as_deref()).await {
+                    if e == "node_egress_locked" {
+                        return Err(fail(
+                            StatusCode::CONFLICT,
+                            json!({ "ok": false, "error": { "code": e, "message": vm2_cluster::egress_lock::LOCKED_LOCAL_EXIT } }),
+                        ));
+                    }
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
                         json!({ "ok": false, "error": { "code": e, "message": e } }),

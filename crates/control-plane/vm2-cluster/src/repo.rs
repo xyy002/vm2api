@@ -48,6 +48,10 @@ impl NodeRecord {
     pub fn updated_at(&self) -> String {
         self.s("updated_at")
     }
+    /// The whole-Mac pf egress lock is on (macOS nodes only).
+    pub fn egress_lock(&self) -> bool {
+        self.0.get("egress_lock").and_then(Value::as_bool) == Some(true)
+    }
 }
 
 /// `getSecrets(id)`.
@@ -119,6 +123,13 @@ pub trait NodeRepo: Send + Sync {
         label: &'a str,
         expected_updated_at: &'a str,
     ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>>;
+    /// `egress_lock`, optimistic like `update_label`.
+    fn set_egress_lock<'a>(
+        &'a self,
+        id: &'a str,
+        enabled: bool,
+        expected_updated_at: &'a str,
+    ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>>;
 }
 
 /// Record, secrets, stored platform.
@@ -187,7 +198,7 @@ impl NodeRepo for MemoryRepo {
                 "id": s.id, "label": s.label, "host": s.host, "port": s.port, "username": s.username,
                 "auth_type": s.auth_type, "host_key_alg": s.host_key_alg.clone().unwrap_or_else(|| "unknown".into()),
                 "host_key_sha256": s.host_key_sha256, "jump_node_id": s.jump_node_id,
-                "created_at": now, "updated_at": now,
+                "egress_lock": false, "created_at": now, "updated_at": now,
             })
             .as_object()
             .cloned()
@@ -256,6 +267,23 @@ impl NodeRepo for MemoryRepo {
         let r = match self.nodes.lock().get_mut(id) {
             Some(n) if n.0.updated_at() == expected_updated_at => {
                 n.0.0.insert("label".into(), json!(label));
+                n.0.0.insert("updated_at".into(), json!(now));
+                Some(n.0.clone())
+            }
+            _ => None,
+        };
+        Box::pin(async move { Ok(r) })
+    }
+    fn set_egress_lock<'a>(
+        &'a self,
+        id: &'a str,
+        enabled: bool,
+        expected_updated_at: &'a str,
+    ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>> {
+        let now = self.now();
+        let r = match self.nodes.lock().get_mut(id) {
+            Some(n) if n.0.updated_at() == expected_updated_at => {
+                n.0.0.insert("egress_lock".into(), json!(enabled));
                 n.0.0.insert("updated_at".into(), json!(now));
                 Some(n.0.clone())
             }
