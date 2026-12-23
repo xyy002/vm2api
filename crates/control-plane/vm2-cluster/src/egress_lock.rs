@@ -4,7 +4,9 @@
 //! Mac drops every outbound packet except:
 //! - to the upstream proxies of the node's slots (table `<vm2_upstreams>`: the proxy IPs named
 //!   by the slots' `run/kin-proxy.json`);
-//! - from the SSH server's ports.
+//! - from the SSH server's ports;
+//! - TCP to the default gateways (table `<vm2_gateways>`, refreshed by the daemon), so a hoster's
+//!   LAN agent polling its router keeps working.
 //!
 //! Both are stateless: connections open while the ruleset loads have no pf state, and a stateful
 //! rule would cut the control plane's SSH session and the forwarders' live upstream connections.
@@ -47,6 +49,8 @@ pub const UPSTREAMS_PATH: &str = "/etc/pf.anchors/com.vm2api.upstreams";
 pub const DAEMON_LABEL: &str = "com.vm2api.egress-lock";
 pub const DAEMON_PATH: &str = "/Library/LaunchDaemons/com.vm2api.egress-lock.plist";
 pub const TABLE: &str = "vm2_upstreams";
+/// The default gateways (TCP only), so the hoster's LAN agent can still reach its router.
+pub const GATEWAY_TABLE: &str = "vm2_gateways";
 /// How long an unconfirmed lock stays before the root timer restores `/etc/pf.conf`.
 pub const REVERT_AFTER_SECS: u32 = 90;
 /// The LaunchDaemon's re-check period.
@@ -74,6 +78,7 @@ pub fn render_ruleset(ssh_ports: &[u16]) -> String {
 # Turn it off from the panel, or on this Mac:
 #   sudo launchctl bootout system/{DAEMON_LABEL}; sudo rm -f {DAEMON_PATH}; sudo pfctl -f /etc/pf.conf
 table <{TABLE}> persist file "{UPSTREAMS_PATH}"
+table <{GATEWAY_TABLE}> persist
 set skip on lo0
 scrub-anchor "com.apple/*"
 nat-anchor "com.apple/*"
@@ -81,6 +86,7 @@ rdr-anchor "com.apple/*"
 dummynet-anchor "com.apple/*"
 pass out quick proto tcp from any port {{ {ports} }} to any no state
 pass out quick proto {{ tcp, udp }} to <{TABLE}> no state
+pass out quick proto tcp to <{GATEWAY_TABLE}> no state
 pass out quick inet proto udp from any port 68 to any port 67 keep state
 pass out quick inet6 proto udp from any port 546 to any port 547 keep state
 pass out quick inet6 proto ipv6-icmp icmp6-type {{ neighbrsol, neighbradv, routersol }} keep state
@@ -109,9 +115,23 @@ fi"#
     )
 }
 
-/// The LaunchDaemon: at boot and every [`REASSERT_SECS`], reload the ruleset if it is gone.
+/// Shell lines (root) that put the current default gateways into [`GATEWAY_TABLE`]. Scoped
+/// (`fe80::1%en0`) and interface (`link#5`) gateways are skipped: pf tables take plain addresses.
+fn gateway_lines() -> String {
+    format!(
+        r#"gw=$( {{ /sbin/route -n get default 2>/dev/null; /sbin/route -n get -inet6 default 2>/dev/null; }} | awk '$1=="gateway:" && $2 ~ /^[0-9a-fA-F.:]+$/ {{print $2}}' )
+if [ -n "$gw" ]; then /sbin/pfctl -q -t {GATEWAY_TABLE} -T replace $gw; else /sbin/pfctl -q -t {GATEWAY_TABLE} -T flush; fi"#
+    )
+}
+
+/// The LaunchDaemon: at boot and every [`REASSERT_SECS`], reload the ruleset if it is gone and
+/// follow default-gateway changes (DHCP).
 pub fn daemon_plist() -> String {
-    let script = format!("[ -f {RULESET_PATH} ] || exit 0\n{}", reassert_lines());
+    let script = format!(
+        "[ -f {RULESET_PATH} ] || exit 0\n{}\n{}",
+        reassert_lines(),
+        gateway_lines()
+    );
     crate::native_slot::render_plist(&json!({
         "Label": DAEMON_LABEL,
         "ProgramArguments": ["/bin/sh", "-c", script],
@@ -173,6 +193,7 @@ pub fn apply_script(ruleset: &str, upstreams: &str, token: &str) -> String {
             "out=$(/sbin/pfctl -E -f {RULESET_PATH} 2>&1) || {{ printf '%s\\n' \"$out\" >&2; exit 5; }}"
         ),
         format!("/sbin/pfctl -q -t {TABLE} -T replace -f {UPSTREAMS_PATH}"),
+        gateway_lines(),
         format!("/bin/launchctl bootout system/{DAEMON_LABEL} >/dev/null 2>&1 || true"),
         format!("/bin/launchctl bootstrap system {DAEMON_PATH}"),
     ]
@@ -195,6 +216,7 @@ pub fn sync_script(upstreams: &str) -> String {
         format!("mv -f {UPSTREAMS_PATH}.tmp {UPSTREAMS_PATH}"),
         reassert_lines(),
         format!("/sbin/pfctl -q -t {TABLE} -T replace -f {UPSTREAMS_PATH}"),
+        gateway_lines(),
         format!("/sbin/pfctl -s rules 2>/dev/null | grep -qF '<{TABLE}>'"),
     ]
     .join("\n")
@@ -730,6 +752,8 @@ mod tests {
         )));
         assert!(r.contains("pass out quick proto tcp from any port { 22, 2222 } to any no state"));
         assert!(r.contains("pass out quick proto { tcp, udp } to <vm2_upstreams> no state"));
+        assert!(r.contains("table <vm2_gateways> persist\n"));
+        assert!(r.contains("pass out quick proto tcp to <vm2_gateways> no state"));
         assert!(r.contains("block return out quick all"));
         // No DNS / NTP exception.
         assert!(!r.contains("port 53"));
@@ -774,6 +798,7 @@ mod tests {
         assert!(p.contains("<key>StartInterval</key>"));
         assert!(p.contains(&format!("/sbin/pfctl -E -f {RULESET_PATH}")));
         assert!(p.contains("grep -qF &apos;&lt;vm2_upstreams&gt;&apos;"));
+        assert!(p.contains("-t vm2_gateways -T replace $gw"));
     }
 
     #[test]
@@ -1112,6 +1137,27 @@ mod e2e_this_mac {
             "A system resolver fails",
             !resolves(&format!("vm2-e2e-{}.example.org", std::process::id())),
         );
+        let gw = String::from_utf8_lossy(
+            &Command::new("/bin/sh")
+                .arg("-c")
+                .arg("/sbin/route -n get default | awk '$1==\"gateway:\"{print $2}'")
+                .output()
+                .expect("route")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let table = root(&format!("/sbin/pfctl -t {GATEWAY_TABLE} -T show")).1;
+        r.check(
+            &format!("A gateway {gw} in <{GATEWAY_TABLE}> ({})", table.trim()),
+            !gw.is_empty() && table.contains(&gw),
+        );
+        if let (Ok(port), Ok(ip)) = (
+            std::env::var("VM2_EGRESS_LOCK_E2E_GW_PORT").map(|p| p.parse::<u16>().unwrap()),
+            gw.parse::<IpAddr>(),
+        ) {
+            r.check(&format!("A gateway {ip}:{port} reachable"), tcp(ip, port));
+        }
         r.note(&format!("A waiting for the {REVERT_AFTER_SECS}s revert"));
         let reverted = wait_until(u64::from(REVERT_AFTER_SECS) + 20, || tcp(blocked, 443));
         r.check(

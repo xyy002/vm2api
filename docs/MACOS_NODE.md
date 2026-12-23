@@ -107,7 +107,9 @@ Seatbelt 只管 CRAG 起的进程。要让**整台 Mac**（所有用户、所有
 开启后 pf 的规则（`/etc/pf.anchors/com.vm2api.conf`，作为主规则集加载，`/etc/pf.conf` 本身不改）：
 
 - 出站只放行：表 `<vm2_upstreams>` 里的上游代理 IP（取自各槽 `run/kin-proxy.json`，文件 `/etc/pf.anchors/com.vm2api.upstreams`）、
-  从 SSH 服务端口发出的包（端口取自当前会话的 `$SSH_CONNECTION` 和 `sshd -T`）、DHCP / DHCPv6、IPv6 邻居发现；
+  从 SSH 服务端口发出的包（端口取自当前会话的 `$SSH_CONNECTION` 和 `sshd -T`）、到默认网关的 TCP（表 `<vm2_gateways>`，
+  守护任务每 30 秒按 `route -n get default` 刷新；托管商的局域网代理如 macpool 的 `lanagent` 靠它接收重启指令；带接口后缀的
+  IPv6 链路本地网关不放行）、DHCP / DHCPv6、IPv6 邻居发现；
   其余一律 `block return`。**DNS、NTP、系统更新、App Store、浏览器都不通。**
 - 这两条放行规则是无状态的（`no state`），加载规则时已经建立的 SSH 会话和转发器到上游的连接不会被切断。
 - 入站不过滤，新的 SSH 登录、屏幕共享照常可用。
