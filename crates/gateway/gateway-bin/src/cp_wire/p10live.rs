@@ -1212,6 +1212,15 @@ impl LiveListInputs {
                 i.kernel_faults = crate::cp_wire::panel_facts::kernel_fault_map(&w.faults, records);
             }
         }
+        if i.darwin_nodes.is_empty() {
+            if let Some(s) = &self.slots {
+                i.darwin_nodes = crate::cp_wire::panel::darwin_nodes_of(records, |id| {
+                    let cluster = s.cluster.clone();
+                    async move { cluster.node_platform(&id).await }
+                })
+                .await;
+            }
+        }
         lap(i, "penalties");
     }
 }

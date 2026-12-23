@@ -252,7 +252,7 @@ pub struct FileSlotData {
 pub struct SlotDetailKernel {
     pub host: Arc<HostPlane>,
     pub project_root: PathBuf,
-    pub darwin_nodes: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
 }
 
 struct DetailProbe<'a> {
@@ -330,12 +330,27 @@ pub async fn kernel_telemetry_apply(
     }
 }
 
-pub fn darwin_node_ids(nodes: &[Value]) -> Vec<String> {
-    nodes
+/// The nodes the records are placed on whose `nodePlatform(id)` is `darwin`. The platform must
+/// come from the cluster manager: it is learned when the link connects, and the proxy pool's node
+/// snapshot does not carry it.
+pub async fn darwin_nodes_of<F, Fut>(records: &[Value], platform: F) -> Vec<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for id in records
         .iter()
-        .filter(|n| n.get("platform").and_then(Value::as_str) == Some("darwin"))
-        .filter_map(|n| n.get("id").map(vm2_store::jscompat_local::to_js_string))
-        .collect()
+        .filter_map(|r| r.get("node_id"))
+        .filter(|v| vm2_core::jscompat_local::value::truthy(Some(v)))
+        .map(vm2_store::jscompat_local::to_js_string)
+    {
+        if seen.insert(id.clone()) && platform(id.clone()).await == "darwin" {
+            out.push(id);
+        }
+    }
+    out
 }
 
 impl SlotDetailKernel {
@@ -344,11 +359,12 @@ impl SlotDetailKernel {
     }
 
     pub async fn process_status(&self, vm: &Value, routing: &Value) -> Value {
-        let node = vm
-            .get("node_id")
-            .filter(|v| vm2_core::jscompat_local::value::truthy(Some(v)))
-            .map(vm2_store::jscompat_local::to_js_string);
-        let native = node.is_some_and(|n| (self.darwin_nodes)().contains(&n));
+        let native = !darwin_nodes_of(std::slice::from_ref(vm), |id| {
+            let cluster = self.cluster.clone();
+            async move { cluster.node_platform(&id).await }
+        })
+        .await
+        .is_empty();
         let probe = DetailProbe {
             k: self,
             vm,
@@ -1276,10 +1292,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             detail: Some(Arc::new(SlotDetailKernel {
                 host: i.host.clone(),
                 project_root: i.project_root.clone(),
-                darwin_nodes: {
-                    let nodes = i.slots.proxies.nodes.clone();
-                    Arc::new(move || darwin_node_ids(&nodes.nodes()))
-                },
+                cluster: i.slots.cluster.clone(),
             })),
         }),
         Arc::new(|| vm2_jscompat::time::now_millis() as i64),
@@ -1443,5 +1456,50 @@ mod quota_tests {
             assert_eq!(vm["reset_5h"], windows[0]["reset_5h"]);
             assert_eq!(vm["reset_7d"], windows[0]["reset_7d"]);
         }
+    }
+
+    #[tokio::test]
+    async fn vm_list_reports_the_platform_of_the_slot_node() {
+        use vm2_panel::handlers::slots::list::build_vm_list;
+        let records = [
+            json!({"id":"vm-mac", "node_id":"node-mac"}),
+            json!({"id":"vm-mac-2", "node_id":"node-mac"}),
+            json!({"id":"vm-linux", "node_id":"node-linux"}),
+            json!({"id":"vm-local"}),
+            json!({"id":"vm-local-empty", "node_id":""}),
+        ];
+        let asked = parking_lot::Mutex::new(Vec::new());
+        let darwin = darwin_nodes_of(&records, |id| {
+            asked.lock().push(id.clone());
+            async move { if id == "node-mac" { "darwin" } else { "linux" }.to_owned() }
+        })
+        .await;
+        assert_eq!(darwin, ["node-mac"]);
+        assert_eq!(*asked.lock(), ["node-mac", "node-linux"]);
+        let inputs = ListInputs {
+            darwin_nodes: darwin,
+            ..Default::default()
+        };
+        let list = build_vm_list(
+            &records,
+            &inputs,
+            vm2_panel::acl::PanelRole::Admin,
+            None,
+            1_800_000_000_000.0,
+        );
+        let platform = |id: &str| {
+            list["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|vm| vm["id"] == id)
+                .map(|vm| vm["node_platform"].clone())
+                .unwrap()
+        };
+        assert_eq!(platform("vm-mac"), "darwin");
+        assert_eq!(platform("vm-mac-2"), "darwin");
+        assert_eq!(platform("vm-linux"), "linux");
+        assert_eq!(platform("vm-local"), Value::Null);
+        assert_eq!(platform("vm-local-empty"), Value::Null);
     }
 }
