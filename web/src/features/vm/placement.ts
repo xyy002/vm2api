@@ -28,6 +28,7 @@ export const PREFLIGHT_CHECK_LABEL: Record<PreflightCheckId, string> = {
   sleep: '休眠',
   socket_path: '套接字',
   payload: '产物',
+  egress_lock: '出网锁',
 }
 
 export type PreflightMark = 'ok' | 'fail' | 'warn'

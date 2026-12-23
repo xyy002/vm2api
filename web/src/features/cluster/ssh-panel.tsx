@@ -15,6 +15,7 @@ import { StatusMark } from '@/components/status-mark'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import { DirectLinkConfig } from '@/features/cluster/direct-link-config'
 import { DockerTab } from '@/features/cluster/docker-tab'
+import { EgressLockConfig } from '@/features/cluster/egress-lock-config'
 import { LINK_STATE_TEXT, remoteLinkTone } from '@/features/cluster/model'
 import { NodeConfig } from '@/features/cluster/node-config'
 import { CLUSTER_NODES_KEY } from '@/features/cluster/queries'
@@ -145,6 +146,14 @@ function LinkTab({
     ['经由', jump ? `${jump.label} · ${jump.host}` : '直连'],
     ['认证', AUTH_TYPE_TEXT[node.auth_type] || node.auth_type],
     ['固定指纹', `${node.host_key_alg} ${node.host_key_sha256}`],
+    ...(node.platform === 'darwin'
+      ? [
+          [
+            '出网锁',
+            node.egress_lock ? '已开启（整机只放行槽位上游代理）' : '未开启',
+          ] as [string, string],
+        ]
+      : []),
     node.platform === 'darwin'
       ? ['运行方式', 'macOS 原生（槽位是 launchd 服务，不用 Docker）']
       : [
@@ -188,6 +197,8 @@ function LinkTab({
       />
 
       <DirectLinkConfig key={node.id} node={node} />
+
+      <EgressLockConfig key={`egress-${node.id}`} node={node} />
 
       <div className='space-y-1.5'>
         <div className='text-xs font-medium'>本机 Docker 桥</div>

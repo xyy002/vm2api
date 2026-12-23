@@ -2,7 +2,8 @@
 //! architecture / memory, `/dev/kvm` for KVM slots, the private slot tree `<root>/vms`
 //! (created 0700 — preflight is what makes a fresh node usable), free disk, root / sudo for
 //! iptables, swap, and whether the slot image is present (a missing tag is only a warning:
-//! slot creation builds it). macOS nodes get `preflight_darwin` instead (launchd, payload).
+//! slot creation builds it). macOS nodes get `preflight_darwin` instead (launchd, payload, and
+//! the whole-Mac egress lock when it is on).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -481,6 +482,32 @@ async fn preflight_darwin(
             format!("darwin/arm64 CRAG 产物 {}", p.digest),
         ),
         Err(e) => add("payload", false, "error", e.message),
+    }
+    if mgr.node_egress_lock(node_id).await.unwrap_or(false) {
+        let status = match mgr.remote_host(node_id).await {
+            Ok(h) => crate::egress_lock::read_status(s, &h).await,
+            Err(e) => Err(e),
+        };
+        match status {
+            Ok(st) if st.active() => add(
+                "egress_lock",
+                true,
+                "error",
+                format!("整机出网锁生效：pf 已启用，放行 {} 个代理地址", st.table),
+            ),
+            Ok(st) => add(
+                "egress_lock",
+                false,
+                "error",
+                format!("整机出网锁未生效：{}", st.problems().join("，")),
+            ),
+            Err(e) => add(
+                "egress_lock",
+                false,
+                "error",
+                format!("无法检查整机出网锁：{}", e.message),
+            ),
+        }
     }
 }
 

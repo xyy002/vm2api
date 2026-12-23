@@ -98,6 +98,7 @@ pub mod crag_publish;
 pub mod direct;
 pub mod docker_ssh;
 pub mod docker_stream;
+pub mod egress_lock;
 pub mod egress_socks;
 pub mod error;
 pub mod gate;

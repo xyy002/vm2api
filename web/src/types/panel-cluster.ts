@@ -58,6 +58,8 @@ export type ClusterApiNode = {
   memory_pressure?: HostMemoryPressure | null
   /** 直连通道（kin-slot-gate，TLS）；未配置为 null。令牌与证书指纹从不返回。 */
   direct_link?: ClusterDirectLink | null
+  /** macOS 节点的整机出网锁（pf 只放行槽位上游代理与 SSH）；老服务端没有该字段。 */
+  egress_lock?: boolean
 }
 
 export type ClusterDirectLink = {
@@ -135,6 +137,7 @@ export type PreflightCheckId =
   | 'sleep'
   | 'socket_path'
   | 'payload'
+  | 'egress_lock'
 
 /** `ok:false` + `level:'error'` 阻断创建；`warn` 只提示。 */
 export type PreflightCheck = {
@@ -185,6 +188,8 @@ export type ClusterNodePatch = {
   private_key?: string
   passphrase?: string
   password?: string
+  /** 只能与 expected_updated_at 一起单独提交。 */
+  egress_lock?: boolean
 }
 
 export type ClusterNodeUpdateProbe = {

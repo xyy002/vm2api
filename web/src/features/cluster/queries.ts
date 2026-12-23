@@ -90,7 +90,7 @@ export function probeNodeUpdate(
 export function updateClusterNode(
   nodeId: string,
   body: ClusterNodePatch,
-  signal: AbortSignal
+  signal?: AbortSignal
 ) {
   return api<ClusterApiNode>(nodePath(nodeId), {
     method: 'PATCH',

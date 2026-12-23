@@ -1193,6 +1193,9 @@ async fn bind(
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.ctl.lock().await;
+    if let Some(r) = locked_local_exit(&ctl, &nodes, &id, &vm_id) {
+        return r;
+    }
     let limit = super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0);
     let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
         Ok(o) => o,
@@ -1217,6 +1220,31 @@ async fn bind(
         StatusCode::OK,
         &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress })),
     )
+}
+
+/// 409 `node_egress_locked`: a slot on a Mac with the whole-Mac egress lock cannot be bound to
+/// the node's own network.
+fn locked_local_exit(
+    ctl: &ExitController<SharedSlots>,
+    nodes: &[Value],
+    proxy_id: &str,
+    vm_id: &str,
+) -> Option<Response> {
+    if !vm2_slot::naming::is_local_egress_id(proxy_id) {
+        return None;
+    }
+    let node = ctl.slots.get(vm_id).and_then(|vm| {
+        vm.get("node_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string)
+    })?;
+    if !vm2_cluster::egress_lock::node_egress_locked(nodes, &node) {
+        return None;
+    }
+    Some(json(
+        StatusCode::CONFLICT,
+        &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": "node_egress_locked", "message": vm2_cluster::egress_lock::LOCKED_LOCAL_EXIT, "details": { "node_id": node } } }),
+    ))
 }
 
 /// Node's 400 for a refused bind (`{ ok:false, error, ...details }`).

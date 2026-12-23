@@ -51,6 +51,7 @@ payload/darwin-arm64/
 | 套接字 | `~/.vm2api/vms/<id>/run/kernel.sock` 不超过 macOS 的 103 字节上限 |
 | 产物 | darwin/arm64 CRAG 产物齐全且合法 |
 | 运行时 | 不能是 KVM |
+| 出网锁 | 开启了整机出网锁时：pf 已启用，锁定规则和守护任务都在 |
 | 内存、磁盘、休眠 | 只提示 |
 
 读不到 Mac 的系统信息时报 `placement_preflight_failed`（预检未通过），不会误报成「不支持 CRAG」。不需要构建镜像。
@@ -90,6 +91,49 @@ Mac 槽可以像 Linux 槽一样绑一条池里的 SOCKS5 / HTTP 代理（创建
 换绑代理时控制面改写 `kin-proxy.json`；槽在运行就重启转发器并重载内核（进行中的请求会断）。换回本机出口时删掉转发器
 服务和这两个文件，kernel.json 不再带代理。绑了代理的槽可以在面板「导入凭证」，控制面经同一条代理换票；只用本机出口的槽
 仍然不行（`proxy_unavailable`），要走登录终端。
+
+## 整机出网锁
+
+Seatbelt 只管 CRAG 起的进程。要让**整台 Mac**（所有用户、所有程序）都只能经槽位的代理出网，在节点面板「连接」页开启
+「整机出网锁」（`PATCH /api/panel/cluster/nodes/:id { egress_lock: true, expected_updated_at }`）。只有 Rust 控制面支持。
+
+开启前提：
+
+- 节点用户是 root 或有免密 sudo（`sudo -n`），否则 `409 egress_sudo_required`；
+- 节点上的每个槽都绑了 SOCKS5 / HTTP 代理，否则 `409 egress_lock_unproxied_slots`（列出槽位）；
+- 每个槽的 `kin-proxy.json` 都按 IP 指向上游。控制面现在启动转发器前会先把代理域名解析成 IP 再写入；老的、仍按域名写的槽要先重启，
+  否则 `409 egress_lock_slots_need_restart`。
+
+开启后 pf 的规则（`/etc/pf.anchors/com.vm2api.conf`，作为主规则集加载，`/etc/pf.conf` 本身不改）：
+
+- 出站只放行：表 `<vm2_upstreams>` 里的上游代理 IP（取自各槽 `run/kin-proxy.json`，文件 `/etc/pf.anchors/com.vm2api.upstreams`）、
+  从 SSH 服务端口发出的包（端口取自当前会话的 `$SSH_CONNECTION` 和 `sshd -T`）、DHCP / DHCPv6、IPv6 邻居发现；
+  其余一律 `block return`。**DNS、NTP、系统更新、App Store、浏览器都不通。**
+- 这两条放行规则是无状态的（`no state`），加载规则时已经建立的 SSH 会话和转发器到上游的连接不会被切断。
+- 入站不过滤，新的 SSH 登录、屏幕共享照常可用。
+- LaunchDaemon `com.vm2api.egress-lock`（`/Library/LaunchDaemons/com.vm2api.egress-lock.plist`）开机加载规则，并每 30 秒检查一次，
+  规则被别的程序换掉或 pf 被关掉时重新加载。
+
+开启过程是「提交确认」式的：写好文件后先起一个 root 计时器，再加载规则；控制面随后**新建一条 SSH 连接**确认节点仍可达，成功才
+取消计时器。确认不了（`egress_lock_unconfirmed`）或规则没生效（`egress_lock_inactive`）时控制面立即撤销；连控制面也断了时，
+计时器在 90 秒后自动恢复 `/etc/pf.conf`。
+
+锁定期间：
+
+- 槽位不能用节点本机出口：绑定 / 换绑到本机出口返回 `409 node_egress_locked`，启动这样的槽也会失败；
+- 槽位启动、换绑代理、删除时，控制面同步刷新放行表；启动时刷新失败，启动就失败；
+- 预检多一项「出网锁」，检查 pf 已启用、规则和守护任务都在。
+
+关闭：面板里关掉（删除守护任务和规则文件，重新加载 `/etc/pf.conf`）。控制面连不上节点时，在 Mac 上执行：
+
+```sh
+sudo launchctl bootout system/com.vm2api.egress-lock
+sudo rm -f /Library/LaunchDaemons/com.vm2api.egress-lock.plist /etc/pf.anchors/com.vm2api.conf /etc/pf.anchors/com.vm2api.upstreams
+sudo pfctl -f /etc/pf.conf
+```
+
+真机验证用一个默认跳过的测试，它会真的锁住运行它的那台 Mac 约 4 分钟（需要免密 sudo）：
+`VM2_EGRESS_LOCK_E2E=1 cargo test -p vm2-cluster --lib e2e_this_mac -- --ignored --nocapture`。
 ## 节点上的布局
 
 ```
@@ -121,7 +165,8 @@ plist 放在槽位目录里，不放 `~/Library/LaunchAgents`，避免登录时 
 ## 首版限制
 
 - 只支持 Claude 的 CRAG v2 槽。Codex、KVM、wrap / kin-kernel、非 CRAG 数据面都会明确拒绝；运行中切换数据面也会被拒。
-- 出口锁只管 Claude 及其子进程；`crag-v2-core` 本身和 `kin-proxy` 不在 Seatbelt 里。同一 macOS 用户下的其它进程也不受限。
+- Seatbelt 出口锁只管 Claude 及其子进程；`crag-v2-core` 本身和 `kin-proxy` 不在 Seatbelt 里，同一 macOS 用户下的其它进程也不受限。
+  要锁整台 Mac 用「整机出网锁」（需要 sudo）。
 - 隔离边界是 SSH 用户：同一节点的槽位共用这个用户、它的网络和硬件，launchd 不限制内存。需要更强隔离时，
   每个账号用单独的 macOS 用户分别接入。
 - 不支持面板终端、直连通道、迁移、切内核和 Docker 类操作，这些接口对 macOS 节点返回 `native_node_unsupported` 或对应的拒绝码。

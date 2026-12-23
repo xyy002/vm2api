@@ -4,6 +4,7 @@ import { ApiError } from '@/lib/api'
 import {
   connectionDraft,
   connectionNodePatch,
+  egressLockPatch,
   NodeEditRequests,
   nodeEditError,
   renameNodePatch,
@@ -170,6 +171,25 @@ describe('node edit payloads', () => {
     expect(() =>
       connectionNodePatch(node, connectionDraft(node), counts)
     ).toThrow('未修改')
+  })
+})
+
+describe('egress lock patch', () => {
+  it('sends only the lock flag and version, for a darwin node, when it changes', () => {
+    const mac = { ...node, platform: 'darwin' as const }
+    expect(egressLockPatch(mac, true)).toEqual({
+      expected_updated_at: node.updated_at,
+      egress_lock: true,
+    })
+    expect(egressLockPatch({ ...mac, egress_lock: true }, false)).toEqual({
+      expected_updated_at: node.updated_at,
+      egress_lock: false,
+    })
+    expect(() => egressLockPatch({ ...mac, egress_lock: true }, true)).toThrow(
+      '已开启'
+    )
+    expect(() => egressLockPatch(mac, false)).toThrow('未开启')
+    expect(() => egressLockPatch(node, true)).toThrow('macOS')
   })
 })
 

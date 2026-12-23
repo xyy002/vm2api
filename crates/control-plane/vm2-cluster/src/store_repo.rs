@@ -185,6 +185,22 @@ impl NodeRepo for StoreRepo {
             Ok(c.publish(self.store.cache().as_ref()).map(NodeRecord))
         })
     }
+    fn set_egress_lock<'a>(
+        &'a self,
+        id: &'a str,
+        enabled: bool,
+        expected_updated_at: &'a str,
+    ) -> BoxFut<'a, ClusterResult<Option<NodeRecord>>> {
+        Box::pin(async move {
+            let c = self
+                .store
+                .cluster_nodes()
+                .set_egress_lock(id, enabled, expected_updated_at)
+                .await
+                .map_err(db)?;
+            Ok(c.publish(self.store.cache().as_ref()).map(NodeRecord))
+        })
+    }
     fn remove<'a>(&'a self, id: &'a str) -> BoxFut<'a, ClusterResult<()>> {
         Box::pin(async move {
             let c = self.store.cluster_nodes().remove(id).await.map_err(db)?;
